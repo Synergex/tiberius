@@ -639,6 +639,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 let id = self.context.next_packet_id();
                 self.send(PacketHeader::sspi(id), super::sspi::SspiMessage(response))
                     .await?;
+            } else if sspi.is_complete() && self.is_eof() {
+                // SQL Server can end a message after the final token and send
+                // LOGINACK and DONE in the next one.
+                self.flushed = false;
             }
         }
 
@@ -1347,9 +1351,11 @@ mod tests {
         use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
         /// Replies to each step from a script and records what it was given.
+        /// The context completes on the first step past the end of the script.
         struct Scripted {
             replies: VecDeque<&'static [u8]>,
             received: Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>,
+            complete: bool,
         }
 
         impl SspiClient for Scripted {
@@ -1358,7 +1364,13 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(input.map(<[u8]>::to_vec));
-                Ok(self.replies.pop_front().unwrap_or_default().to_vec())
+                let reply = self.replies.pop_front();
+                self.complete = reply.is_none();
+                Ok(reply.unwrap_or_default().to_vec())
+            }
+
+            fn is_complete(&self) -> bool {
+                self.complete
             }
         }
 
@@ -1408,6 +1420,7 @@ mod tests {
             let sspi = Scripted {
                 replies: replies.iter().copied().collect(),
                 received: received.clone(),
+                complete: false,
             };
             let connection: Connection<Compat<DuplexStream>> = Connection {
                 transport: Framed::new(MaybeTlsStream::Raw(client.compat()), PacketCodec),
@@ -1461,6 +1474,18 @@ mod tests {
         async fn a_final_server_token_is_consumed_without_a_reply() {
             let (result, received, _) = exchange(&[b"kerberos"], |mut peer| async move {
                 respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
+                peer
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
+        }
+
+        #[tokio::test]
+        async fn a_final_server_token_may_end_its_own_message() {
+            let (result, received, _) = exchange(&[b"kerberos"], |mut peer| async move {
+                respond(&mut peer, &[&server_token(b"mutual")]).await;
+                respond(&mut peer, &[&done()]).await;
                 peer
             })
             .await;

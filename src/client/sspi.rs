@@ -8,6 +8,10 @@ use bytes::BytesMut;
 /// empty token means there is nothing to send.
 pub(crate) trait SspiClient {
     fn step(&mut self, input: Option<&[u8]>) -> crate::Result<Vec<u8>>;
+
+    /// True once the security context is established; the server then owes
+    /// only the rest of the login response.
+    fn is_complete(&self) -> bool;
 }
 
 /// An SSPI message body is the raw token, sized by the packet header.
@@ -55,6 +59,7 @@ mod negotiate {
     pub(crate) struct Negotiate {
         credentials: SecHandle,
         context: Option<SecHandle>,
+        complete: bool,
         spn: Vec<u16>,
     }
 
@@ -79,6 +84,7 @@ mod negotiate {
             Ok(Self {
                 credentials,
                 context: None,
+                complete: false,
                 spn: spn.encode_utf16().chain(Some(0)).collect(),
             })
         }
@@ -133,6 +139,7 @@ mod negotiate {
             };
             if status >= 0 {
                 self.context = Some(context);
+                self.complete = status == SEC_E_OK || status == SEC_I_COMPLETE_NEEDED;
                 if status == SEC_I_COMPLETE_NEEDED || status == SEC_I_COMPLETE_AND_CONTINUE {
                     status = unsafe { CompleteAuthToken(&context, &out_desc) };
                 }
@@ -154,6 +161,10 @@ mod negotiate {
                 SEC_E_OK | SEC_I_CONTINUE_NEEDED => Ok(token),
                 error => Err(io::Error::from_raw_os_error(error).into()),
             }
+        }
+
+        fn is_complete(&self) -> bool {
+            self.complete
         }
     }
 
