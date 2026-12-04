@@ -635,14 +635,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
 
         while let Some(token) = TokenStream::new(&mut self).flush_sspi_or_done().await? {
             let response = sspi.step(Some(token.as_ref()))?;
-            if !response.is_empty() {
-                let id = self.context.next_packet_id();
-                self.send(PacketHeader::sspi(id), super::sspi::SspiMessage(response))
-                    .await?;
-            } else if sspi.is_complete() && self.is_eof() {
-                // SQL Server can end a message after the final token and send
-                // LOGINACK and DONE in the next one.
-                self.flushed = false;
+            // A server that wants an answer ends its message after its token.
+            // Tokens after it mean the server has moved on to the rest of the
+            // login response.
+            let server_waits = self.is_eof();
+            match (response.is_empty(), server_waits) {
+                (false, true) => {
+                    let id = self.context.next_packet_id();
+                    self.send(PacketHeader::sspi(id), super::sspi::SspiMessage(response))
+                        .await?;
+                }
+                (false, false) => {
+                    return Err(crate::Error::Protocol(
+                        "SSPI: the server ended the security exchange, but the client still had a token to send".into(),
+                    ));
+                }
+                (true, true) if sspi.is_complete() => {
+                    // SQL Server can end a message after the final token and
+                    // send LOGINACK and DONE in the next one.
+                    self.flushed = false;
+                }
+                (true, true) => {
+                    return Err(crate::Error::Protocol(
+                        "SSPI: the security context produced no response to the server's challenge"
+                            .into(),
+                    ));
+                }
+                (true, false) => (),
             }
         }
 
@@ -1531,10 +1550,29 @@ mod tests {
                 peer
             })
             .await;
-            assert!(
-                matches!(result, Err(crate::Error::Protocol(_))),
-                "{result:?}"
-            );
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("no response"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_reply_to_a_server_that_moved_on_is_not_sent() {
+            let (result, received, _) =
+                exchange(&[b"negotiate", b"unasked"], |mut peer| async move {
+                    respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
+                    peer
+                })
+                .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("still had a token"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
         }
     }
 
