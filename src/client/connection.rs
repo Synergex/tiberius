@@ -18,7 +18,7 @@ use crate::{
 };
 use asynchronous_codec::Framed;
 use bytes::{Buf, BytesMut};
-#[cfg(any(windows, feature = "integrated-auth-gssapi"))]
+#[cfg(all(unix, feature = "integrated-auth-gssapi"))]
 use codec::TokenSspi;
 use futures_util::future::{select, Either};
 use futures_util::io::{AsyncRead, AsyncWrite};
@@ -39,8 +39,6 @@ use std::sync::Arc;
 use std::{cmp, fmt::Debug, io, pin::Pin, task};
 use task::Poll;
 use tracing::{event, Level};
-#[cfg(all(windows, feature = "winauth"))]
-use winauth::NextBytes;
 
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
 /// can be used as a `Stream` to fetch [`Packet`]s from and to `send` packets
@@ -169,7 +167,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         TokenStream::new(self).flush_done().await
     }
 
-    #[cfg(any(windows, feature = "integrated-auth-gssapi"))]
+    #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
     /// Flush the incoming token stream until receiving `SSPI` token.
     async fn flush_sspi(&mut self) -> crate::Result<TokenSspi> {
         TokenStream::new(self).flush_sspi().await
@@ -567,31 +565,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             }
             #[cfg(all(windows, feature = "winauth"))]
             AuthMethod::Windows(auth) => {
-                let spn = self.context.spn().to_string();
-                let builder = winauth::NtlmV2ClientBuilder::new().target_spn(spn);
-                let mut client = builder.build(auth.domain, auth.user, auth.password);
-
-                login_message.integrated_security(client.next_bytes(None)?);
-
-                let id = self.context.next_packet_id();
-                self.send(PacketHeader::login(id), login_message).await?;
-
-                self = self.post_login_encryption(encryption);
-
-                let sspi_bytes = self.flush_sspi().await?;
-
-                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
-                    Some(sspi_response) => {
-                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
-
-                        let id = self.context.next_packet_id();
-                        let header = PacketHeader::login(id);
-
-                        let token = TokenSspi::new(sspi_response);
-                        self.send(header, token).await?;
-                    }
-                    None => unreachable!(),
-                }
+                let ntlm = super::sspi::Ntlm::new(self.context.spn(), auth);
+                return self.sspi_login(ntlm, login_message, encryption).await;
             }
             AuthMethod::None => {
                 let id = self.context.next_packet_id();

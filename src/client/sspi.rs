@@ -24,6 +24,41 @@ impl Encode<BytesMut> for SspiMessage {
     }
 }
 
+/// NTLM with explicit credentials. Raw NTLM has no server token after the
+/// challenge: answering it completes the client's side.
+#[cfg(all(windows, feature = "winauth"))]
+pub(crate) struct Ntlm {
+    client: winauth::NtlmV2Client<'static>,
+    complete: bool,
+}
+
+#[cfg(all(windows, feature = "winauth"))]
+impl Ntlm {
+    pub(crate) fn new(spn: &str, auth: crate::client::auth::WindowsAuth) -> Self {
+        let client = winauth::NtlmV2ClientBuilder::new()
+            .target_spn(spn.to_owned())
+            .build(auth.domain, auth.user, auth.password);
+        Self {
+            client,
+            complete: false,
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "winauth"))]
+impl SspiClient for Ntlm {
+    fn step(&mut self, input: Option<&[u8]>) -> crate::Result<Vec<u8>> {
+        use winauth::NextBytes;
+        let token = self.client.next_bytes(input)?.unwrap_or_default();
+        self.complete = input.is_some();
+        Ok(token)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
 #[cfg(all(windows, feature = "winauth"))]
 pub(crate) use negotiate::Negotiate;
 
