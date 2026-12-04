@@ -62,6 +62,50 @@ impl SspiClient for Ntlm {
 #[cfg(all(windows, feature = "winauth"))]
 pub(crate) use negotiate::Negotiate;
 
+#[cfg(all(unix, feature = "integrated-auth-gssapi"))]
+pub(crate) use kerberos::Kerberos;
+
+#[cfg(all(unix, feature = "integrated-auth-gssapi"))]
+mod kerberos {
+    use super::SspiClient;
+    use libgssapi::{
+        context::{ClientCtx, CtxFlags, SecurityContext},
+        credential::{Cred, CredUsage},
+        name::Name,
+        oid::{OidSet, GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
+    };
+
+    /// Kerberos through GSSAPI for the default credential cache, with
+    /// mutual authentication.
+    pub(crate) struct Kerberos(ClientCtx);
+
+    impl Kerberos {
+        pub(crate) fn new(spn: &str) -> crate::Result<Self> {
+            let mut mechanisms = OidSet::new()?;
+            mechanisms.add(&GSS_MECH_KRB5)?;
+            let credentials = Cred::acquire(None, None, CredUsage::Initiate, Some(&mechanisms))?;
+            let target = Name::new(spn.as_bytes(), Some(&GSS_NT_KRB5_PRINCIPAL))?;
+            Ok(Self(ClientCtx::new(
+                Some(credentials),
+                target,
+                CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_SEQUENCE_FLAG,
+                None,
+            )))
+        }
+    }
+
+    impl SspiClient for Kerberos {
+        fn step(&mut self, input: Option<&[u8]>) -> crate::Result<Vec<u8>> {
+            let token = self.0.step(input, None)?;
+            Ok(token.map(|token| token.to_vec()).unwrap_or_default())
+        }
+
+        fn is_complete(&self) -> bool {
+            self.0.is_complete()
+        }
+    }
+}
+
 #[cfg(all(windows, feature = "winauth"))]
 mod negotiate {
     use super::SspiClient;

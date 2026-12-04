@@ -138,7 +138,11 @@ where
 
     /// Reads a login response up to the server's next security token or its
     /// final DONE, reporting errors and routing as `flush_done` does.
-    #[cfg(any(test, all(windows, feature = "winauth")))]
+    #[cfg(any(
+        test,
+        all(windows, feature = "winauth"),
+        all(unix, feature = "integrated-auth-gssapi")
+    ))]
     pub(crate) async fn flush_sspi_or_done(self) -> crate::Result<Option<TokenSspi>> {
         let mut stream = self.try_unfold();
         let mut last_error = None;
@@ -169,28 +173,6 @@ where
                         None => Error::Protocol("Never got DONE token.".into()),
                     })
                 }
-            }
-        }
-    }
-
-    #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
-    pub(crate) async fn flush_sspi(self) -> crate::Result<TokenSspi> {
-        let mut stream = self.try_unfold();
-        let mut last_error = None;
-
-        loop {
-            match stream.try_next().await? {
-                Some(ReceivedToken::Error(error)) => {
-                    if last_error.is_none() {
-                        last_error = Some(error);
-                    }
-                }
-                Some(ReceivedToken::Sspi(token)) => return Ok(token),
-                Some(_) => (),
-                None => match last_error {
-                    Some(err) => return Err(crate::Error::Server(err)),
-                    None => return Err(crate::Error::Protocol("Never got SSPI token.".into())),
-                },
             }
         }
     }

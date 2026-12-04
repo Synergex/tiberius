@@ -6,7 +6,11 @@ mod cursor;
 mod prepared;
 mod rpc_call;
 mod rpc_response;
-#[cfg(any(test, all(windows, feature = "winauth")))]
+#[cfg(any(
+    test,
+    all(windows, feature = "winauth"),
+    all(unix, feature = "integrated-auth-gssapi")
+))]
 mod sspi;
 
 mod tls;
