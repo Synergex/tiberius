@@ -618,9 +618,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(self)
     }
 
-    /// Exchanges security tokens until the login response ends. Kerberos may
-    /// finish with no server token, or with a final one before LOGINACK; NTLM
-    /// answers a challenge.
+    /// Exchanges security tokens until the login response ends. NTLM answers
+    /// a challenge; Kerberos completes with the server's final token, which
+    /// may share a message with LOGINACK or end its own. The login fails if
+    /// the response ends before the security context completes.
     #[cfg(any(test, all(windows, feature = "winauth")))]
     async fn sspi_login(
         mut self,
@@ -663,6 +664,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 }
                 (true, false) => (),
             }
+        }
+
+        // The context asked for mutual authentication. A login response that
+        // ends before the context completes never proved the server's
+        // identity, whatever the server says about the login.
+        if !sspi.is_complete() {
+            return Err(crate::Error::Protocol(
+                "SSPI: the server ended the login before the security exchange completed, so its identity was not verified"
+                    .into(),
+            ));
         }
 
         Ok(self)
@@ -1369,10 +1380,25 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
         use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
+        /// One scripted step: the token it returns, and whether the context
+        /// is complete after it.
+        type Reply = (&'static [u8], bool);
+
+        /// A step that leaves the context waiting for the server.
+        fn sends(token: &'static [u8]) -> Reply {
+            (token, false)
+        }
+
+        /// A step that completes the context.
+        fn finishes(token: &'static [u8]) -> Reply {
+            (token, true)
+        }
+
         /// Replies to each step from a script and records what it was given.
-        /// The context completes on the first step past the end of the script.
+        /// A step past the end of the script completes the context with no
+        /// token.
         struct Scripted {
-            replies: VecDeque<&'static [u8]>,
+            replies: VecDeque<Reply>,
             received: Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>,
             complete: bool,
         }
@@ -1383,9 +1409,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(input.map(<[u8]>::to_vec));
-                let reply = self.replies.pop_front();
-                self.complete = reply.is_none();
-                Ok(reply.unwrap_or_default().to_vec())
+                let (token, complete) = self.replies.pop_front().unwrap_or((b"", true));
+                self.complete = complete;
+                Ok(token.to_vec())
             }
 
             fn is_complete(&self) -> bool {
@@ -1428,7 +1454,7 @@ mod tests {
         /// Logs in with `replies` while `server` plays the other side, and
         /// returns the result, every step input, and the login's SSPI bytes.
         async fn exchange<F>(
-            replies: &[&'static [u8]],
+            replies: &[Reply],
             server: impl FnOnce(DuplexStream) -> F,
         ) -> (crate::Result<()>, Vec<Option<Vec<u8>>>, Vec<u8>)
         where
@@ -1478,20 +1504,37 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_login_completed_without_a_server_token_needs_one_step() {
-            let (result, received, initial) = exchange(&[b"kerberos"], |mut peer| async move {
-                respond(&mut peer, &[&done()]).await;
-                peer
-            })
-            .await;
+        async fn a_context_complete_after_one_step_needs_no_server_token() {
+            let (result, received, initial) =
+                exchange(&[finishes(b"kerberos")], |mut peer| async move {
+                    respond(&mut peer, &[&done()]).await;
+                    peer
+                })
+                .await;
             result.unwrap();
             assert_eq!(initial, b"kerberos");
             assert_eq!(received, [None]);
         }
 
         #[tokio::test]
+        async fn a_login_that_ends_before_the_context_completes_fails() {
+            let (result, received, _) = exchange(&[sends(b"kerberos")], |mut peer| async move {
+                respond(&mut peer, &[&done()]).await;
+                peer
+            })
+            .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("identity was not verified"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(received, [None]);
+        }
+
+        #[tokio::test]
         async fn a_final_server_token_is_consumed_without_a_reply() {
-            let (result, received, _) = exchange(&[b"kerberos"], |mut peer| async move {
+            let (result, received, _) = exchange(&[sends(b"kerberos")], |mut peer| async move {
                 respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
                 peer
             })
@@ -1502,7 +1545,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_final_server_token_may_end_its_own_message() {
-            let (result, received, _) = exchange(&[b"kerberos"], |mut peer| async move {
+            let (result, received, _) = exchange(&[sends(b"kerberos")], |mut peer| async move {
                 respond(&mut peer, &[&server_token(b"mutual")]).await;
                 respond(&mut peer, &[&done()]).await;
                 peer
@@ -1514,16 +1557,18 @@ mod tests {
 
         #[tokio::test]
         async fn a_challenge_is_answered_with_a_raw_sspi_message() {
-            let (result, received, initial) =
-                exchange(&[b"negotiate", b"authenticate"], |mut peer| async move {
+            let (result, received, initial) = exchange(
+                &[sends(b"negotiate"), finishes(b"authenticate")],
+                |mut peer| async move {
                     respond(&mut peer, &[&server_token(b"challenge")]).await;
                     let (kind, payload) = read_packet(&mut peer).await;
                     assert_eq!(kind, PacketType::Sspi as u8);
                     assert_eq!(payload, b"authenticate");
                     respond(&mut peer, &[&done()]).await;
                     peer
-                })
-                .await;
+                },
+            )
+            .await;
             result.unwrap();
             assert_eq!(initial, b"negotiate");
             assert_eq!(received, [None, Some(b"challenge".to_vec())]);
@@ -1531,7 +1576,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_login_error_fails_the_exchange() {
-            let (result, _, _) = exchange(&[b"negotiate"], |mut peer| async move {
+            let (result, _, _) = exchange(&[sends(b"negotiate")], |mut peer| async move {
                 let error = encoded(TokenError::new(18456, 1, 14, "Login failed", "srv", "", 1));
                 respond(&mut peer, &[&error, &done()]).await;
                 peer
@@ -1545,11 +1590,12 @@ mod tests {
 
         #[tokio::test]
         async fn a_challenge_without_a_reply_fails_instead_of_waiting() {
-            let (result, _, _) = exchange(&[b"negotiate", b""], |mut peer| async move {
-                respond(&mut peer, &[&server_token(b"challenge")]).await;
-                peer
-            })
-            .await;
+            let (result, _, _) =
+                exchange(&[sends(b"negotiate"), sends(b"")], |mut peer| async move {
+                    respond(&mut peer, &[&server_token(b"challenge")]).await;
+                    peer
+                })
+                .await;
             match result {
                 Err(crate::Error::Protocol(message)) => {
                     assert!(message.contains("no response"), "{message}")
@@ -1560,12 +1606,14 @@ mod tests {
 
         #[tokio::test]
         async fn a_reply_to_a_server_that_moved_on_is_not_sent() {
-            let (result, received, _) =
-                exchange(&[b"negotiate", b"unasked"], |mut peer| async move {
+            let (result, received, _) = exchange(
+                &[sends(b"negotiate"), sends(b"unasked")],
+                |mut peer| async move {
                     respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
                     peer
-                })
-                .await;
+                },
+            )
+            .await;
             match result {
                 Err(crate::Error::Protocol(message)) => {
                     assert!(message.contains("still had a token"), "{message}")
