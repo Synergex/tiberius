@@ -124,6 +124,12 @@ mod negotiate {
     };
     use windows_sys::Win32::Security::Credentials::SecHandle;
 
+    /// ISC_REQ_DELEGATE lets Kerberos forward the user's ticket-granting
+    /// ticket, but Windows forwards it only when the domain trusts the SQL
+    /// Server account for unconstrained delegation. An administrator sets
+    /// that up so the server can reach linked servers as the user (a double
+    /// hop); dropping the flag would break those setups. Constrained
+    /// delegation needs no forwarded ticket, and NTLM cannot delegate.
     const FLAGS: u32 = ISC_REQ_ALLOCATE_MEMORY
         | ISC_REQ_CONFIDENTIALITY
         | ISC_REQ_CONNECTION
