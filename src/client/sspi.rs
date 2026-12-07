@@ -273,3 +273,38 @@ mod negotiate {
         }
     }
 }
+
+#[cfg(all(test, windows, feature = "winauth"))]
+mod tests {
+    use super::{Ntlm, SspiClient};
+    use crate::client::auth::WindowsAuth;
+    use winauth::{windows::NtlmSspiBuilder, NextBytes};
+
+    /// Windows' own NTLM package plays the server. It only issues the
+    /// challenge, so the credentials need not exist.
+    #[test]
+    fn ntlm_sends_raw_tokens_and_completes_once_it_answers_the_challenge() {
+        let auth = WindowsAuth {
+            user: "user".into(),
+            password: "password".into(),
+            domain: Some("DOMAIN".into()),
+        };
+        let mut ntlm = Ntlm::new("MSSQLSvc/server:1433", auth);
+        let mut server = NtlmSspiBuilder::new().inbound().build().unwrap();
+
+        let negotiate = ntlm.step(None).unwrap();
+        assert!(
+            negotiate.starts_with(b"NTLMSSP\0\x01\0\0\0"),
+            "{negotiate:02x?}"
+        );
+        assert!(!ntlm.is_complete());
+
+        let challenge = server.next_bytes(Some(&negotiate)).unwrap().unwrap();
+        let authenticate = ntlm.step(Some(&challenge)).unwrap();
+        assert!(
+            authenticate.starts_with(b"NTLMSSP\0\x03\0\0\0"),
+            "{authenticate:02x?}"
+        );
+        assert!(ntlm.is_complete());
+    }
+}
