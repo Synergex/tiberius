@@ -10,7 +10,9 @@ pub(crate) trait SspiClient {
     fn step(&mut self, input: Option<&[u8]>) -> crate::Result<Vec<u8>>;
 
     /// True once the security context is established; the server then owes
-    /// only the rest of the login response.
+    /// only the rest of the login response. With Kerberos and mutual
+    /// authentication, that includes checking the server's reply. NTLM
+    /// completes without any proof of the server's identity.
     fn is_complete(&self) -> bool;
 }
 

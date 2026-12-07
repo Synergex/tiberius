@@ -592,13 +592,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             }
         }
 
-        // The context asked for mutual authentication. A login response that
-        // ends before the context completes never proved the server's
-        // identity, whatever the server says about the login.
+        // A login response that ends before the context completes cut the
+        // exchange short, whatever the server says about the login. With
+        // Kerberos, where the Negotiate and GSSAPI clients ask for mutual
+        // authentication, the missing step is the server's proof of identity.
+        // NTLM, explicit or chosen by Negotiate, completes without any such
+        // proof, so the Negotiate client does not require ISC_RET_MUTUAL_AUTH.
+        // Nothing ties the rest of the connection to this exchange either:
+        // only a validated TLS certificate keeps out a man in the middle.
         if !sspi.is_complete() {
             return Err(crate::Error::Protocol(
-                "SSPI: the server ended the login before the security exchange completed, so its identity was not verified"
-                    .into(),
+                "SSPI: the server ended the login before the security exchange completed".into(),
             ));
         }
 
@@ -1451,7 +1455,10 @@ mod tests {
             .await;
             match result {
                 Err(crate::Error::Protocol(message)) => {
-                    assert!(message.contains("identity was not verified"), "{message}")
+                    assert!(
+                        message.contains("before the security exchange completed"),
+                        "{message}"
+                    )
                 }
                 other => panic!("{other:?}"),
             }
