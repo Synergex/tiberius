@@ -244,7 +244,7 @@ impl<'a> LoginMessage<'a> {
             .unwrap_or(false)
     }
 
-    #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), windows))]
+    #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), windows, test))]
     pub fn integrated_security(&mut self, bytes: Option<Vec<u8>>) {
         if bytes.is_some() {
             self.option_flags_2.insert(OptionFlag2::IntegratedSecurity);
@@ -339,6 +339,7 @@ impl<'a> Encode<BytesMut> for LoginMessage<'a> {
 
         let mut data_offset = cursor.position() as usize + var_data.len() * 2 * 2 + 6;
         let mut fea_ext_offset = 0;
+        let sspi_length = self.integrated_security.as_ref().map_or(0, Vec::len);
 
         for (i, value) in var_data.iter().enumerate() {
             if i == 5 {
@@ -357,7 +358,7 @@ impl<'a> Encode<BytesMut> for LoginMessage<'a> {
 
             // ibSSPI
             if i == 10 {
-                let length = if let Some(ref bytes) = self.integrated_security {
+                if let Some(ref bytes) = self.integrated_security {
                     let bak = cursor.position();
 
                     cursor.set_position(data_offset as u64);
@@ -365,13 +366,11 @@ impl<'a> Encode<BytesMut> for LoginMessage<'a> {
 
                     data_offset += bytes.len();
                     cursor.set_position(bak);
+                }
 
-                    bytes.len()
-                } else {
-                    0
-                };
-
-                cursor.write_u16::<LittleEndian>(length as u16)?;
+                // cbSSPI; a longer token sets it to 0xFFFF and puts its
+                // length in cbSSPILong
+                cursor.write_u16::<LittleEndian>(sspi_length.min(u16::MAX as usize) as u16)?;
 
                 continue;
             }
@@ -404,7 +403,12 @@ impl<'a> Encode<BytesMut> for LoginMessage<'a> {
         }
 
         // cbSSPILong
-        cursor.write_u32::<LittleEndian>(0)?;
+        let sspi_long = if sspi_length > u16::MAX as usize {
+            sspi_length as u32
+        } else {
+            0
+        };
+        cursor.write_u32::<LittleEndian>(sspi_long)?;
 
         // FeatureExt
         if let Some(fed_auth_ext) = self.fed_auth_ext {
@@ -550,12 +554,31 @@ impl<'a> Decode<BytesMut> for LoginMessage<'a> {
         // 9. ClientId (6 bytes); this is included in var_data so we don't lack the bytes of cbSspiLong (4=2*2) and can insert it at the correct position
         let _ = cursor.read_u32::<LittleEndian>()?;
         let _ = cursor.read_u16::<LittleEndian>()?;
-        let is = read_offset_length_bytes!();
-        ret.integrated_security = if is.is_empty() { None } else { Some(is) };
+        let sspi_offset = cursor.read_u16::<LittleEndian>()? as usize;
+        let sspi_length = cursor.read_u16::<LittleEndian>()?;
         let _ = read_offset_length_string!(); // ibAtchDBFile
         let _ = read_offset_length_string!(); // ibChangePassword
-                                              // let _ = cursor.read_u32::<LittleEndian>()?;
-                                              // cbSSPILong
+
+        // A cbSSPI of 0xFFFF means cbSSPILong holds the length, unless it is 0
+        let sspi_length = match sspi_length {
+            u16::MAX => match cursor.read_u32::<LittleEndian>()? {
+                0 => u16::MAX as usize,
+                long => long as usize,
+            },
+            short => short as usize,
+        };
+        let sspi = cursor
+            .get_ref()
+            .get(sspi_offset..)
+            .and_then(|rest| rest.get(..sspi_length))
+            .ok_or_else(|| {
+                crate::Error::Protocol("LOGIN7: SSPI data runs past the end of the message".into())
+            })?;
+        ret.integrated_security = if sspi.is_empty() {
+            None
+        } else {
+            Some(sspi.to_vec())
+        };
 
         if fea_ext_offset != 0 {
             cursor.set_position((fea_ext_offset) as u64);
@@ -635,6 +658,49 @@ mod tests {
         let decoded = LoginMessage::decode(&mut payload).expect("decode should succeed");
 
         assert_eq!(login, decoded);
+    }
+
+    #[test]
+    fn sspi_longer_than_0xffff_bytes_uses_cb_sspi_long() {
+        // (token length, cbSSPI, cbSSPILong)
+        for (len, short, long) in [
+            (1_000, 1_000, 0),
+            (65_535, 0xFFFF, 0),
+            (65_536, 0xFFFF, 65_536),
+            (70_000, 0xFFFF, 70_000),
+        ] {
+            let mut payload = BytesMut::new();
+            let mut login = LoginMessage::new();
+            login.integrated_security(Some((0..len).map(|i| i as u8).collect()));
+            login
+                .clone()
+                .encode(&mut payload)
+                .expect("encode should succeed");
+
+            let cb_sspi = u16::from_le_bytes([payload[80], payload[81]]);
+            let cb_sspi_long = u32::from_le_bytes(payload[90..94].try_into().unwrap());
+            assert_eq!(
+                (cb_sspi, cb_sspi_long),
+                (short, long),
+                "token of {len} bytes"
+            );
+
+            let decoded = LoginMessage::decode(&mut payload).expect("decode should succeed");
+            assert_eq!(login, decoded, "token of {len} bytes");
+        }
+    }
+
+    #[test]
+    fn sspi_length_past_the_end_is_an_error() {
+        let mut payload = BytesMut::new();
+        let mut login = LoginMessage::new();
+        login.integrated_security(Some(vec![1, 2, 3]));
+        login.encode(&mut payload).expect("encode should succeed");
+
+        payload[80..82].copy_from_slice(&u16::MAX.to_le_bytes());
+        payload[90..94].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(LoginMessage::decode(&mut payload).is_err());
     }
 
     #[test]

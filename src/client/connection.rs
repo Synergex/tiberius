@@ -18,29 +18,16 @@ use crate::{
 };
 use asynchronous_codec::Framed;
 use bytes::{Buf, BytesMut};
-#[cfg(any(windows, feature = "integrated-auth-gssapi"))]
-use codec::TokenSspi;
 use futures_util::future::{select, Either};
 use futures_util::io::{AsyncRead, AsyncWrite};
 use futures_util::ready;
 use futures_util::sink::SinkExt;
 use futures_util::stream::{Stream, TryStream, TryStreamExt};
-#[cfg(all(unix, feature = "integrated-auth-gssapi"))]
-use libgssapi::{
-    context::{ClientCtx, CtxFlags},
-    credential::{Cred, CredUsage},
-    name::Name,
-    oid::{OidSet, GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
-};
 use pretty_hex::*;
-#[cfg(all(unix, feature = "integrated-auth-gssapi"))]
-use std::ops::Deref;
 use std::sync::Arc;
 use std::{cmp, fmt::Debug, io, pin::Pin, task};
 use task::Poll;
 use tracing::{event, Level};
-#[cfg(all(windows, feature = "winauth"))]
-use winauth::{windows::NtlmSspiBuilder, NextBytes};
 
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
 /// can be used as a `Stream` to fetch [`Packet`]s from and to `send` packets
@@ -137,7 +124,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             encryption
         };
 
-        let mut connection = connection
+        let connection = connection
             .login(
                 config.auth,
                 encryption,
@@ -148,8 +135,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 prelogin,
             )
             .await?;
-
-        connection.flush_done().await?;
 
         Ok(connection)
     }
@@ -169,12 +154,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// Flush the incoming token stream until receiving `DONE` token.
     async fn flush_done(&mut self) -> crate::Result<TokenDone> {
         TokenStream::new(self).flush_done().await
-    }
-
-    #[cfg(any(windows, feature = "integrated-auth-gssapi"))]
-    /// Flush the incoming token stream until receiving `SSPI` token.
-    async fn flush_sspi(&mut self) -> crate::Result<TokenSspi> {
-        TokenStream::new(self).flush_sspi().await
     }
 
     #[cfg(any(
@@ -523,100 +502,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         match auth {
             #[cfg(all(windows, feature = "winauth"))]
             AuthMethod::Integrated => {
-                let mut client = NtlmSspiBuilder::new()
-                    .target_spn(self.context.spn())
-                    .build()?;
-
-                login_message.integrated_security(client.next_bytes(None)?);
-
-                let id = self.context.next_packet_id();
-                self.send(PacketHeader::login(id), login_message).await?;
-
-                self = self.post_login_encryption(encryption);
-
-                let sspi_bytes = self.flush_sspi().await?;
-
-                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
-                    Some(sspi_response) => {
-                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
-
-                        let id = self.context.next_packet_id();
-                        let header = PacketHeader::login(id);
-
-                        let token = TokenSspi::new(sspi_response);
-                        self.send(header, token).await?;
-                    }
-                    None => unreachable!(),
-                }
+                let negotiate = super::sspi::Negotiate::new(self.context.spn())?;
+                return self.sspi_login(negotiate, login_message, encryption).await;
             }
             #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
             AuthMethod::Integrated => {
-                let mut s = OidSet::new()?;
-                s.add(&GSS_MECH_KRB5)?;
-
-                let client_cred = Cred::acquire(None, None, CredUsage::Initiate, Some(&s))?;
-
-                let mut ctx = ClientCtx::new(
-                    Some(client_cred),
-                    Name::new(self.context.spn().as_bytes(), Some(&GSS_NT_KRB5_PRINCIPAL))?,
-                    CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_SEQUENCE_FLAG,
-                    None,
-                );
-
-                let init_token = ctx.step(None, None)?;
-
-                login_message.integrated_security(Some(Vec::from(init_token.unwrap().deref())));
-
-                let id = self.context.next_packet_id();
-                self.send(PacketHeader::login(id), login_message).await?;
-
-                self = self.post_login_encryption(encryption);
-
-                let auth_bytes = self.flush_sspi().await?;
-
-                let next_token = match ctx.step(Some(auth_bytes.as_ref()), None)? {
-                    Some(response) => {
-                        event!(Level::TRACE, response_len = response.len());
-                        TokenSspi::new(Vec::from(response.deref()))
-                    }
-                    None => {
-                        event!(Level::TRACE, response_len = 0);
-                        TokenSspi::new(Vec::new())
-                    }
-                };
-
-                let id = self.context.next_packet_id();
-                let header = PacketHeader::login(id);
-
-                self.send(header, next_token).await?;
+                let kerberos = super::sspi::Kerberos::new(self.context.spn())?;
+                return self.sspi_login(kerberos, login_message, encryption).await;
             }
             #[cfg(all(windows, feature = "winauth"))]
             AuthMethod::Windows(auth) => {
-                let spn = self.context.spn().to_string();
-                let builder = winauth::NtlmV2ClientBuilder::new().target_spn(spn);
-                let mut client = builder.build(auth.domain, auth.user, auth.password);
-
-                login_message.integrated_security(client.next_bytes(None)?);
-
-                let id = self.context.next_packet_id();
-                self.send(PacketHeader::login(id), login_message).await?;
-
-                self = self.post_login_encryption(encryption);
-
-                let sspi_bytes = self.flush_sspi().await?;
-
-                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
-                    Some(sspi_response) => {
-                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
-
-                        let id = self.context.next_packet_id();
-                        let header = PacketHeader::login(id);
-
-                        let token = TokenSspi::new(sspi_response);
-                        self.send(header, token).await?;
-                    }
-                    None => unreachable!(),
-                }
+                let ntlm = super::sspi::Ntlm::new(self.context.spn(), auth);
+                return self.sspi_login(ntlm, login_message, encryption).await;
             }
             AuthMethod::None => {
                 let id = self.context.next_packet_id();
@@ -637,6 +534,76 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 self.send(PacketHeader::login(id), login_message).await?;
                 self = self.post_login_encryption(encryption);
             }
+        }
+
+        self.flush_done().await?;
+        Ok(self)
+    }
+
+    /// Exchanges security tokens until the login response ends. NTLM answers
+    /// a challenge; Kerberos completes with the server's final token, which
+    /// may share a message with LOGINACK or end its own. The login fails if
+    /// the response ends before the security context completes.
+    #[cfg(any(
+        test,
+        all(windows, feature = "winauth"),
+        all(unix, feature = "integrated-auth-gssapi")
+    ))]
+    async fn sspi_login(
+        mut self,
+        mut sspi: impl super::sspi::SspiClient,
+        mut login_message: LoginMessage<'_>,
+        encryption: EncryptionLevel,
+    ) -> crate::Result<Self> {
+        login_message.integrated_security(Some(sspi.step(None)?));
+        let id = self.context.next_packet_id();
+        self.send(PacketHeader::login(id), login_message).await?;
+        self = self.post_login_encryption(encryption);
+
+        while let Some(token) = TokenStream::new(&mut self).flush_sspi_or_done().await? {
+            let response = sspi.step(Some(token.as_ref()))?;
+            // A server that wants an answer ends its message after its token.
+            // Tokens after it mean the server has moved on to the rest of the
+            // login response.
+            let server_waits = self.is_eof();
+            match (response.is_empty(), server_waits) {
+                (false, true) => {
+                    let id = self.context.next_packet_id();
+                    self.send(PacketHeader::sspi(id), super::sspi::SspiMessage(response))
+                        .await?;
+                }
+                (false, false) => {
+                    return Err(crate::Error::Protocol(
+                        "SSPI: the server ended the security exchange, but the client still had a token to send".into(),
+                    ));
+                }
+                (true, true) if sspi.is_complete() => {
+                    // SQL Server can end a message after the final token and
+                    // send LOGINACK and DONE in the next one.
+                    self.flushed = false;
+                }
+                (true, true) => {
+                    return Err(crate::Error::Protocol(
+                        "SSPI: the security context produced no response to the server's challenge"
+                            .into(),
+                    ));
+                }
+                (true, false) => (),
+            }
+        }
+
+        // A login response that ends before the context completes cut the
+        // exchange short, whatever the server says about the login. With
+        // Kerberos, where the Negotiate and GSSAPI clients ask for mutual
+        // authentication, the missing step is the server's proof of identity.
+        // NTLM, explicit or chosen by Negotiate, completes without any such
+        // proof, so the Negotiate client does not require ISC_RET_MUTUAL_AUTH.
+        // Nothing ties the rest of the connection to this exchange either:
+        // only a validated TLS certificate keeps out a man in the middle.
+        if !sspi.is_complete() {
+            return Err(crate::Error::Protocol(
+                "SSPI: the server ended the login before the security exchange completed".into(),
+            ));
         }
 
         Ok(self)
@@ -1332,6 +1299,310 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), Some(16917));
         assert!(!error.leaves_connection_usable(), "{error:?}");
+    }
+
+    mod sspi {
+        use super::*;
+        use crate::client::sspi::SspiClient;
+        use crate::tds::codec::{Decode, PacketType, TokenSspi};
+        use std::collections::VecDeque;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
+
+        /// One scripted step: the token it returns, and whether the context
+        /// is complete after it.
+        type Reply = (&'static [u8], bool);
+
+        /// A step that leaves the context waiting for the server.
+        fn sends(token: &'static [u8]) -> Reply {
+            (token, false)
+        }
+
+        /// A step that completes the context.
+        fn finishes(token: &'static [u8]) -> Reply {
+            (token, true)
+        }
+
+        /// Replies to each step from a script and records what it was given.
+        /// A step past the end of the script completes the context with no
+        /// token.
+        struct Scripted {
+            replies: VecDeque<Reply>,
+            received: Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>,
+            complete: bool,
+        }
+
+        impl SspiClient for Scripted {
+            fn step(&mut self, input: Option<&[u8]>) -> crate::Result<Vec<u8>> {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push(input.map(<[u8]>::to_vec));
+                let (token, complete) = self.replies.pop_front().unwrap_or((b"", true));
+                self.complete = complete;
+                Ok(token.to_vec())
+            }
+
+            fn is_complete(&self) -> bool {
+                self.complete
+            }
+        }
+
+        async fn read_packet(stream: &mut DuplexStream) -> (u8, Vec<u8>) {
+            let mut header = [0; 8];
+            stream.read_exact(&mut header).await.unwrap();
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize - 8;
+            let mut payload = vec![0; length];
+            stream.read_exact(&mut payload).await.unwrap();
+            (header[0], payload)
+        }
+
+        async fn respond(stream: &mut DuplexStream, tokens: &[&[u8]]) {
+            respond_in_packets(stream, &[&tokens.concat()]).await;
+        }
+
+        /// Sends one message, a packet for each of `payloads`.
+        async fn respond_in_packets(stream: &mut DuplexStream, payloads: &[&[u8]]) {
+            for (i, payload) in payloads.iter().enumerate() {
+                let last = i + 1 == payloads.len();
+                let mut packet = vec![PacketType::TabularResult as u8, u8::from(last)];
+                packet.extend(((payload.len() + 8) as u16).to_be_bytes());
+                packet.extend([0, 0, 1, 0]);
+                packet.extend(*payload);
+                stream.write_all(&packet).await.unwrap();
+            }
+        }
+
+        fn encoded(item: impl Encode<BytesMut>) -> Vec<u8> {
+            let mut bytes = BytesMut::new();
+            item.encode(&mut bytes).unwrap();
+            bytes.to_vec()
+        }
+
+        fn server_token(bytes: &[u8]) -> Vec<u8> {
+            encoded(TokenSspi::from_bytes(bytes.to_vec()))
+        }
+
+        fn done() -> Vec<u8> {
+            encoded(TokenDone::default())
+        }
+
+        /// Logs in with `replies` while `server` plays the other side, and
+        /// returns the result, every step input, and the login's SSPI bytes.
+        async fn exchange<F>(
+            replies: &[Reply],
+            server: impl FnOnce(DuplexStream) -> F,
+        ) -> (crate::Result<()>, Vec<Option<Vec<u8>>>, Vec<u8>)
+        where
+            F: std::future::Future<Output = DuplexStream>,
+        {
+            let (client, mut peer) = tokio::io::duplex(1 << 16);
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sspi = Scripted {
+                replies: replies.iter().copied().collect(),
+                received: received.clone(),
+                complete: false,
+            };
+            let connection: Connection<Compat<DuplexStream>> = Connection {
+                transport: Framed::new(MaybeTlsStream::Raw(client.compat()), PacketCodec),
+                flushed: false,
+                buffered_only: false,
+                mid_token: false,
+                broken: false,
+                attention_pending: false,
+                context: Context::new(),
+                buf: BytesMut::new(),
+                cancellation: Arc::new(CancellationState::new()),
+            };
+            let login = async {
+                let (kind, payload) = read_packet(&mut peer).await;
+                assert_eq!(kind, PacketType::TDSv7Login as u8);
+                let login = LoginMessage::decode(&mut BytesMut::from(&payload[..])).unwrap();
+                let initial = login.integrated_security_bytes().unwrap().to_vec();
+                let mut peer = server(peer).await;
+                let mut rest = Vec::new();
+                peer.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.is_empty(), "unexpected bytes after login: {rest:?}");
+                initial
+            };
+            let client = async {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    connection.sspi_login(sspi, LoginMessage::new(), EncryptionLevel::NotSupported),
+                )
+                .await
+                .expect("login exchange hung");
+                result.map(drop)
+            };
+            let (result, initial) = tokio::join!(client, login);
+            let received = received.lock().unwrap().clone();
+            (result, received, initial)
+        }
+
+        #[tokio::test]
+        async fn a_context_complete_after_one_step_needs_no_server_token() {
+            let (result, received, initial) =
+                exchange(&[finishes(b"kerberos")], |mut peer| async move {
+                    respond(&mut peer, &[&done()]).await;
+                    peer
+                })
+                .await;
+            result.unwrap();
+            assert_eq!(initial, b"kerberos");
+            assert_eq!(received, [None]);
+        }
+
+        #[tokio::test]
+        async fn a_login_that_ends_before_the_context_completes_fails() {
+            let (result, received, _) = exchange(&[sends(b"kerberos")], |mut peer| async move {
+                respond(&mut peer, &[&done()]).await;
+                peer
+            })
+            .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(
+                        message.contains("before the security exchange completed"),
+                        "{message}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(received, [None]);
+        }
+
+        #[tokio::test]
+        async fn a_final_server_token_is_consumed_without_a_reply() {
+            let (result, received, _) = exchange(&[sends(b"kerberos")], |mut peer| async move {
+                respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
+                peer
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
+        }
+
+        #[tokio::test]
+        async fn a_final_server_token_may_end_its_own_message() {
+            let (result, received, _) = exchange(&[sends(b"kerberos")], |mut peer| async move {
+                respond(&mut peer, &[&server_token(b"mutual")]).await;
+                respond(&mut peer, &[&done()]).await;
+                peer
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
+        }
+
+        #[tokio::test]
+        async fn a_challenge_is_answered_with_a_raw_sspi_message() {
+            let (result, received, initial) = exchange(
+                &[sends(b"negotiate"), finishes(b"authenticate")],
+                |mut peer| async move {
+                    respond(&mut peer, &[&server_token(b"challenge")]).await;
+                    let (kind, payload) = read_packet(&mut peer).await;
+                    assert_eq!(kind, PacketType::Sspi as u8);
+                    assert_eq!(payload, b"authenticate");
+                    respond(&mut peer, &[&done()]).await;
+                    peer
+                },
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(initial, b"negotiate");
+            assert_eq!(received, [None, Some(b"challenge".to_vec())]);
+        }
+
+        #[tokio::test]
+        async fn a_login_error_fails_the_exchange() {
+            let (result, _, _) = exchange(&[sends(b"negotiate")], |mut peer| async move {
+                let error = encoded(TokenError::new(18456, 1, 14, "Login failed", "srv", "", 1));
+                respond(&mut peer, &[&error, &done()]).await;
+                peer
+            })
+            .await;
+            match result {
+                Err(crate::Error::Server(error)) => assert_eq!(error.code(), 18456),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_challenge_without_a_reply_fails_instead_of_waiting() {
+            let (result, _, _) =
+                exchange(&[sends(b"negotiate"), sends(b"")], |mut peer| async move {
+                    respond(&mut peer, &[&server_token(b"challenge")]).await;
+                    peer
+                })
+                .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("no response"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_reply_to_a_server_that_moved_on_is_not_sent() {
+            let (result, received, _) = exchange(
+                &[sends(b"negotiate"), sends(b"unasked")],
+                |mut peer| async move {
+                    respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
+                    peer
+                },
+            )
+            .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("still had a token"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
+        }
+
+        #[tokio::test]
+        async fn a_challenge_split_across_packets_is_answered() {
+            let (result, received, _) = exchange(
+                &[sends(b"negotiate"), finishes(b"authenticate")],
+                |mut peer| async move {
+                    let challenge = server_token(b"challenge");
+                    let (first, second) = challenge.split_at(5);
+                    respond_in_packets(&mut peer, &[first, second]).await;
+                    let (kind, payload) = read_packet(&mut peer).await;
+                    assert_eq!(kind, PacketType::Sspi as u8);
+                    assert_eq!(payload, b"authenticate");
+                    respond(&mut peer, &[&done()]).await;
+                    peer
+                },
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(received, [None, Some(b"challenge".to_vec())]);
+        }
+
+        /// The token ends a packet, but not the message: the server is not
+        /// waiting, even though nothing is left in the buffer.
+        #[tokio::test]
+        async fn a_reply_to_a_server_that_moved_on_in_another_packet_is_not_sent() {
+            let (result, received, _) = exchange(
+                &[sends(b"negotiate"), sends(b"unasked")],
+                |mut peer| async move {
+                    respond_in_packets(&mut peer, &[&server_token(b"mutual"), &done()]).await;
+                    peer
+                },
+            )
+            .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("still had a token"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
+        }
     }
 
     fn duplicate_key_error() -> BytesMut {
