@@ -1359,12 +1359,19 @@ mod tests {
         }
 
         async fn respond(stream: &mut DuplexStream, tokens: &[&[u8]]) {
-            let payload = tokens.concat();
-            let mut packet = vec![PacketType::TabularResult as u8, 1];
-            packet.extend(((payload.len() + 8) as u16).to_be_bytes());
-            packet.extend([0, 0, 1, 0]);
-            packet.extend(payload);
-            stream.write_all(&packet).await.unwrap();
+            respond_in_packets(stream, &[&tokens.concat()]).await;
+        }
+
+        /// Sends one message, a packet for each of `payloads`.
+        async fn respond_in_packets(stream: &mut DuplexStream, payloads: &[&[u8]]) {
+            for (i, payload) in payloads.iter().enumerate() {
+                let last = i + 1 == payloads.len();
+                let mut packet = vec![PacketType::TabularResult as u8, u8::from(last)];
+                packet.extend(((payload.len() + 8) as u16).to_be_bytes());
+                packet.extend([0, 0, 1, 0]);
+                packet.extend(*payload);
+                stream.write_all(&packet).await.unwrap();
+            }
         }
 
         fn encoded(item: impl Encode<BytesMut>) -> Vec<u8> {
@@ -1543,6 +1550,47 @@ mod tests {
                 &[sends(b"negotiate"), sends(b"unasked")],
                 |mut peer| async move {
                     respond(&mut peer, &[&server_token(b"mutual"), &done()]).await;
+                    peer
+                },
+            )
+            .await;
+            match result {
+                Err(crate::Error::Protocol(message)) => {
+                    assert!(message.contains("still had a token"), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(received, [None, Some(b"mutual".to_vec())]);
+        }
+
+        #[tokio::test]
+        async fn a_challenge_split_across_packets_is_answered() {
+            let (result, received, _) = exchange(
+                &[sends(b"negotiate"), finishes(b"authenticate")],
+                |mut peer| async move {
+                    let challenge = server_token(b"challenge");
+                    let (first, second) = challenge.split_at(5);
+                    respond_in_packets(&mut peer, &[first, second]).await;
+                    let (kind, payload) = read_packet(&mut peer).await;
+                    assert_eq!(kind, PacketType::Sspi as u8);
+                    assert_eq!(payload, b"authenticate");
+                    respond(&mut peer, &[&done()]).await;
+                    peer
+                },
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(received, [None, Some(b"challenge".to_vec())]);
+        }
+
+        /// The token ends a packet, but not the message: the server is not
+        /// waiting, even though nothing is left in the buffer.
+        #[tokio::test]
+        async fn a_reply_to_a_server_that_moved_on_in_another_packet_is_not_sent() {
+            let (result, received, _) = exchange(
+                &[sends(b"negotiate"), sends(b"unasked")],
+                |mut peer| async move {
+                    respond_in_packets(&mut peer, &[&server_token(b"mutual"), &done()]).await;
                     peer
                 },
             )
