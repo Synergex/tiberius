@@ -1902,7 +1902,7 @@ where
 {
     // A value below one is declared numeric(s,s): it needs no integer digit,
     // so each scale here sits at the top of its length band.
-    for scale in [1u8, 9, 19, 28, 37] {
+    for scale in [1u8, 9, 19, 28, 37, 38] {
         let largest = 10i128.pow(scale as u32) - 1;
 
         for value in [1, largest, -largest] {
@@ -1921,6 +1921,29 @@ where
             assert_eq!(Some(num), row.get(0));
             assert_eq!(Some(scale as i32), row.get(1), "{num:?}");
         }
+    }
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn numeric_over_38_digits_fails_before_reaching_the_server<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for scale in [0, 37, 38] {
+        let num = Numeric::new_with_scale(10i128.pow(38), scale);
+        let err = conn.query("SELECT @P1", &[&num]).await.map(|_| ());
+        assert!(
+            matches!(err, Err(tiberius::error::Error::Conversion(_))),
+            "{err:?}"
+        );
+
+        // Nothing was sent, so the connection stays usable.
+        let row = conn.query("SELECT 1", &[]).await?.into_row().await?;
+        assert_eq!(Some(1i32), row.unwrap().get(0));
     }
 
     Ok(())
@@ -2431,9 +2454,9 @@ where
     Ok(())
 }
 
-#[cfg(all(feature = "tds73", feature = "chrono"))]
+#[cfg(feature = "chrono")]
 #[test_on_runtimes]
-async fn date_time_fixed_convertion<S>(mut conn: tiberius::Client<S>) -> Result<()>
+async fn date_time_fixed_conversion<S>(mut conn: tiberius::Client<S>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -2454,6 +2477,7 @@ where
         .unwrap();
 
     assert_eq!(Some(dt), row.get(0));
+    assert_eq!(Some(dt.with_timezone(&chrono::Utc)), row.get(0));
 
     Ok(())
 }
@@ -3256,6 +3280,68 @@ where
         other => panic!("expected String, got {:?}", other),
     }
 
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn sql_variant_read_datetime2_and_datetimeoffset<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    use tiberius::time::{Date, DateTime2, DateTimeOffset, Time};
+
+    let row = conn
+        .query(
+            "SELECT CAST(CAST('2024-02-29T23:59:59.9999999' AS datetime2(7)) AS sql_variant),
+                    CAST(CAST('2024-03-01T05:29:59.9999999+05:30' AS datetimeoffset(7)) AS sql_variant)",
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?
+        .unwrap();
+
+    // Both timestamps have the same UTC date and time on the wire.
+    let dt = DateTime2::new(Date::new(738_944), Time::new(863_999_999_999, 7));
+    let datetime: &VariantData = row.get(0).unwrap();
+    let offset: &VariantData = row.get(1).unwrap();
+    assert_eq!(
+        datetime.decode_typed().await?.1,
+        ColumnData::DateTime2(Some(dt))
+    );
+    assert_eq!(
+        offset.decode_typed().await?.1,
+        ColumnData::DateTimeOffset(Some(DateTimeOffset::new(dt, 330)))
+    );
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn sql_variant_read_binary<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    // The first two bytes look like a length prefix for the remaining bytes.
+    let row = conn
+        .query(
+            "SELECT CAST(CAST(0x020001FF AS binary(4)) AS sql_variant),
+                    CAST(CAST(0x020001FF AS varbinary(8)) AS sql_variant)",
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?
+        .unwrap();
+
+    for i in 0..2 {
+        let variant: &VariantData = row.get(i).unwrap();
+        assert_eq!(
+            variant.decode_typed().await?.1,
+            ColumnData::Binary(Some(vec![2, 0, 1, 255].into()))
+        );
+    }
     Ok(())
 }
 

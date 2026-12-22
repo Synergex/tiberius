@@ -168,6 +168,47 @@ test_bulk_type!(numeric_28_28(
     (0..100).map(|i| Numeric::new_with_scale(10i128.pow(28) - 1 - i, 28))
 ));
 
+#[test_on_runtimes]
+async fn bulk_load_discards_only_the_rejected_row<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let table = format!("##{}", random_table().await);
+    conn.execute(
+        format!("CREATE TABLE {table} (id INT NOT NULL, n DECIMAL(4,2) NOT NULL)"),
+        &[],
+    )
+    .await?;
+
+    let row = |id: i32, value| {
+        let mut row = TokenRow::new();
+        row.push(id.into_sql());
+        row.push(Numeric::new_with_scale(value, 2).into_sql());
+        row
+    };
+    let mut bulk = conn.bulk_insert(&table).await?;
+    bulk.send(row(1, 1)).await?;
+    let err = bulk.send(row(2, 10_000)).await.unwrap_err();
+    assert!(
+        matches!(err, tiberius::error::Error::BulkInput(_)),
+        "{err:?}"
+    );
+    bulk.send(row(3, 3)).await?;
+    assert_eq!(bulk.finalize().await?.total(), 2);
+
+    let rows = conn
+        .query(format!("SELECT id, n FROM {table} ORDER BY id"), &[])
+        .await?
+        .into_first_result()
+        .await?;
+    assert_eq!(rows.len(), 2);
+    for (row, id) in rows.iter().zip([1i32, 3]) {
+        assert_eq!(row.get(0), Some(id));
+        assert_eq!(row.get(1), Some(Numeric::new_with_scale(id.into(), 2)));
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "tds73", feature = "chrono"))]
 test_bulk_type!(datetime2(
     "DATETIME2",

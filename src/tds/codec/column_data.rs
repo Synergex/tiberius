@@ -18,7 +18,7 @@ mod time;
 mod var_len;
 mod xml;
 
-use super::{Encode, FixedLenType, TypeInfo, VarLenContext, VarLenType};
+use super::{valid_numeric_metadata, Encode, FixedLenType, TypeInfo, VarLenContext, VarLenType};
 use crate::tds::time::{Date, DateTime2, DateTimeOffset, Time};
 use crate::{
     tds::{time::DateTime, time::SmallDateTime, xml::XmlData, Collation, Numeric},
@@ -639,6 +639,11 @@ fn encode_variant_payload(ty: TypeInfo, value: ColumnData<'_>) -> crate::Result<
             ty,
             VarLenType::Decimaln | VarLenType::Numericn | VarLenType::Decimal | VarLenType::Numeric
         ) => {
+            if !valid_numeric_metadata(precision, scale) {
+                return Err(crate::Error::BulkInput(
+                    "sql_variant: invalid numeric precision or scale".into(),
+                ));
+            }
             if num.scale() != scale {
                 return Err(crate::Error::BulkInput(
                     format!(
@@ -862,8 +867,9 @@ async fn decode_variant_payload(
                 ));
             }
             let scale = prop_bytes[0];
+            let time_len = value_bytes.len().saturating_sub(3);
             let value = ColumnData::DateTime2(Some(
-                DateTime2::decode(&mut reader, scale as usize, value_bytes.len()).await?,
+                DateTime2::decode(&mut reader, scale as usize, time_len).await?,
             ));
             if reader.remaining() != 0 {
                 return Err(crate::Error::Protocol(
@@ -884,11 +890,11 @@ async fn decode_variant_payload(
                 ));
             }
             let scale = prop_bytes[0];
-            let rlen = u8::try_from(value_bytes.len()).map_err(|_| {
+            let time_len = u8::try_from(value_bytes.len().saturating_sub(5)).map_err(|_| {
                 crate::Error::Protocol("sql_variant: datetimeoffset length overflow".into())
             })?;
             let value = ColumnData::DateTimeOffset(Some(
-                DateTimeOffset::decode(&mut reader, scale as usize, rlen).await?,
+                DateTimeOffset::decode(&mut reader, scale as usize, time_len).await?,
             ));
             if reader.remaining() != 0 {
                 return Err(crate::Error::Protocol(
@@ -910,6 +916,11 @@ async fn decode_variant_payload(
             }
             let precision = prop_bytes[0];
             let scale = prop_bytes[1];
+            if !valid_numeric_metadata(precision, scale) {
+                return Err(crate::Error::Protocol(
+                    "sql_variant: invalid numeric precision or scale".into(),
+                ));
+            }
             let expected_len = numeric_len_from_precision(precision) as usize;
             let mut buf = BytesMut::with_capacity(1 + value_bytes.len());
             match value_bytes.len() {
@@ -936,7 +947,7 @@ async fn decode_variant_payload(
                 }
             }
             let mut numeric_reader = VariantReader::new(buf);
-            let numeric = Numeric::decode(&mut numeric_reader, scale)
+            let numeric = Numeric::decode(&mut numeric_reader, precision, scale)
                 .await?
                 .ok_or_else(|| {
                     crate::Error::Protocol("sql_variant: numeric null".into())
@@ -964,26 +975,6 @@ async fn decode_variant_payload(
             let info = prop.get_u32_le();
             let sort_id = prop.get_u8();
             let max_len = prop.get_u16_le() as usize;
-            let len_prefix = if matches!(var_ty, VarLenType::BigVarChar | VarLenType::BigChar) {
-                2
-            } else {
-                1
-            };
-            let value_bytes = if value_bytes.len() >= len_prefix {
-                let declared = if len_prefix == 2 {
-                    u16::from_le_bytes([value_bytes[0], value_bytes[1]]) as usize
-                } else {
-                    value_bytes[0] as usize
-                };
-                let remaining = value_bytes.len().saturating_sub(len_prefix);
-                if declared == remaining && declared <= max_len {
-                    &value_bytes[len_prefix..]
-                } else {
-                    value_bytes
-                }
-            } else {
-                value_bytes
-            };
             if value_bytes.len() > max_len {
                 return Err(crate::Error::Protocol(
                     "sql_variant: char length exceeds max".into(),
@@ -1005,17 +996,6 @@ async fn decode_variant_payload(
             let info = prop.get_u32_le();
             let sort_id = prop.get_u8();
             let max_len = prop.get_u16_le() as usize;
-            let value_bytes = if value_bytes.len() >= 2 {
-                let declared = u16::from_le_bytes([value_bytes[0], value_bytes[1]]) as usize;
-                let remaining = value_bytes.len().saturating_sub(2);
-                if declared == remaining && declared <= max_len {
-                    &value_bytes[2..]
-                } else {
-                    value_bytes
-                }
-            } else {
-                value_bytes
-            };
             if value_bytes.len() > max_len {
                 return Err(crate::Error::Protocol(
                     "sql_variant: nchar length exceeds max".into(),
@@ -1046,26 +1026,6 @@ async fn decode_variant_payload(
             }
             let mut prop = prop_bytes;
             let max_len = prop.get_u16_le() as usize;
-            let len_prefix = if matches!(var_ty, VarLenType::BigVarBin | VarLenType::BigBinary) {
-                2
-            } else {
-                1
-            };
-            let value_bytes = if value_bytes.len() >= len_prefix {
-                let declared = if len_prefix == 2 {
-                    u16::from_le_bytes([value_bytes[0], value_bytes[1]]) as usize
-                } else {
-                    value_bytes[0] as usize
-                };
-                let remaining = value_bytes.len().saturating_sub(len_prefix);
-                if declared == remaining && declared <= max_len {
-                    &value_bytes[len_prefix..]
-                } else {
-                    value_bytes
-                }
-            } else {
-                value_bytes
-            };
             if value_bytes.len() > max_len {
                 return Err(crate::Error::Protocol(
                     "sql_variant: binary length exceeds max".into(),
@@ -1281,12 +1241,17 @@ impl<'a> ColumnData<'a> {
         let res = match ctx {
             TypeInfo::FixedLen(fixed_ty) => fixed_len::decode(src, fixed_ty).await?,
             TypeInfo::VarLenSized(cx) => var_len::decode(src, cx).await?,
-            TypeInfo::VarLenSizedPrecision { ty, scale, .. } => match ty {
+            TypeInfo::VarLenSizedPrecision {
+                ty,
+                precision,
+                scale,
+                ..
+            } => match ty {
                 VarLenType::Decimaln
                 | VarLenType::Numericn
                 | VarLenType::Decimal
                 | VarLenType::Numeric => {
-                    ColumnData::Numeric(Numeric::decode(src, *scale).await?)
+                    ColumnData::Numeric(Numeric::decode(src, *precision, *scale).await?)
                 }
                 _ => {
                     return Err(crate::Error::Protocol(
@@ -1887,11 +1852,18 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                 dst.put_u8(0);
                 xml.into_owned().encode(&mut *dst)?;
             }
-            (ColumnData::Numeric(opt), Some(TypeInfo::VarLenSizedPrecision { ty, scale, .. }))
-                if ty == &VarLenType::Numericn
-                    || ty == &VarLenType::Decimaln
-                    || ty == &VarLenType::Numeric
-                    || ty == &VarLenType::Decimal =>
+            (
+                ColumnData::Numeric(opt),
+                Some(TypeInfo::VarLenSizedPrecision {
+                    ty,
+                    precision,
+                    scale,
+                    ..
+                }),
+            ) if ty == &VarLenType::Numericn
+                || ty == &VarLenType::Decimaln
+                || ty == &VarLenType::Numeric
+                || ty == &VarLenType::Decimal =>
             {
                 if let Some(num) = opt {
                     if scale != &num.scale() {
@@ -1900,6 +1872,16 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                                 "numeric scale mismatch: expected {} got {}",
                                 scale,
                                 num.scale()
+                            )
+                            .into(),
+                        ));
+                    }
+                    if num.precision() > *precision {
+                        return Err(crate::Error::BulkInput(
+                            format!(
+                                "numeric precision overflow: {} digits exceed declared precision {}",
+                                num.precision(),
+                                precision
                             )
                             .into(),
                         ));
@@ -2665,7 +2647,7 @@ mod tests {
 
     #[tokio::test]
     async fn numeric_below_one_fits_declared_size() {
-        for (scale, size) in [(1, 5), (9, 5), (19, 9), (28, 13), (37, 17)] {
+        for (scale, size) in [(1, 5), (9, 5), (19, 9), (28, 13), (37, 17), (38, 17)] {
             let ti = TypeInfo::VarLenSizedPrecision {
                 ty: VarLenType::Numericn,
                 size,
@@ -2683,6 +2665,49 @@ mod tests {
 
                 test_round_trip(ti.clone(), d).await;
             }
+        }
+    }
+
+    #[test]
+    fn numeric_encode_rejects_values_exceeding_declared_precision() {
+        let ty = TypeInfo::VarLenSizedPrecision {
+            ty: VarLenType::Numericn,
+            size: 5,
+            precision: 4,
+            scale: 2,
+        };
+        let encode = |value| {
+            let mut buf = BytesMut::new();
+            let mut dst = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ty);
+            ColumnData::Numeric(Some(Numeric::new_with_scale(value, 2))).encode(&mut dst)
+        };
+
+        for value in [9_999, -9_999, 1, 0] {
+            encode(value).unwrap_or_else(|e| panic!("{value} fits numeric(4,2): {e}"));
+        }
+        for value in [10_000, -10_000] {
+            let err = encode(value).expect_err("five digits overflow numeric(4,2)");
+            assert!(matches!(err, Error::BulkInput(_)), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_decode_rejects_values_exceeding_declared_precision() {
+        let ty = TypeInfo::VarLenSizedPrecision {
+            ty: VarLenType::Numericn,
+            size: 5,
+            precision: 4,
+            scale: 2,
+        };
+        for sign in [0, 1] {
+            let mut wire = BytesMut::new();
+            wire.put_u8(5);
+            wire.put_u8(sign);
+            wire.put_u32_le(10_000);
+            assert!(matches!(
+                ColumnData::decode(&mut wire.into_sql_read_bytes(), &ty).await,
+                Err(Error::Protocol(_))
+            ));
         }
     }
 
@@ -3196,6 +3221,109 @@ mod tests {
             .expect("decode typed variant");
         assert_eq!(decoded_ty, ty);
         assert_eq!(decoded_value, value);
+    }
+
+    #[tokio::test]
+    async fn ssvariant_preserves_data_that_looks_like_a_length_prefix() {
+        let text = "Billing address for account 123456";
+        let cases = [
+            (VarLenType::NVarchar, ColumnData::String(Some(text.into()))),
+            (
+                VarLenType::BigVarChar,
+                ColumnData::String(Some("\x02\0ab".into())),
+            ),
+            (
+                VarLenType::BigVarBin,
+                ColumnData::Binary(Some(vec![2, 0, 1, 2].into())),
+            ),
+        ];
+
+        for (base, value) in cases {
+            let collation = (base != VarLenType::BigVarBin).then(|| Collation::new(0x0409, 0));
+            let ty = TypeInfo::VarLenSized(VarLenContext::new(base, 80, collation));
+            let variant = VariantData::from_typed(ty.clone(), value.clone()).unwrap();
+            assert_eq!(variant.decode_typed().await.unwrap(), (ty, value));
+        }
+    }
+
+    #[tokio::test]
+    async fn ssvariant_varchar_honors_utf8_collation() {
+        // English (US) with the UTF-8 flag, sort ID 0, varchar(32).
+        let mut payload = vec![VarLenType::BigVarChar as u8, 7, 9, 4, 0, 4, 0, 32, 0];
+        let text = "café 東京";
+        payload.extend_from_slice(text.as_bytes());
+        let (ty, value) = decode_variant_payload(&payload).await.unwrap();
+        assert_eq!(value, ColumnData::String(Some(text.into())));
+        assert_eq!(
+            VariantData::from_typed(ty, value).unwrap().payload(),
+            payload
+        );
+    }
+
+    #[tokio::test]
+    async fn ssvariant_datetime_decodes_each_time_width() {
+        for scale in [0, 4, 7] {
+            let increments = 86_400 * 10u64.pow(scale as u32) - 1;
+            let dt = DateTime2::new(Date::new(738_944), Time::new(increments, scale));
+            let dto = DateTimeOffset::new(dt, -480);
+            for (base, value) in [
+                (VarLenType::Datetime2, ColumnData::DateTime2(Some(dt))),
+                (
+                    VarLenType::DatetimeOffsetn,
+                    ColumnData::DateTimeOffset(Some(dto)),
+                ),
+            ] {
+                let ty = TypeInfo::VarLenSized(VarLenContext::new(base, scale.into(), None));
+                let variant = VariantData::from_typed(ty.clone(), value.clone()).unwrap();
+                assert_eq!(variant.decode_typed().await.unwrap(), (ty, value));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ssvariant_decimal_accepts_scale_38_and_rejects_invalid_metadata() {
+        let mut payload = vec![VarLenType::Decimaln as u8, 2, 38, 38, 0];
+        payload.extend_from_slice(&1u128.to_le_bytes());
+        let (_, value) = decode_variant_payload(&payload).await.unwrap();
+        let ColumnData::Numeric(Some(number)) = value else {
+            panic!("expected decimal");
+        };
+        assert_eq!(
+            number.to_string(),
+            "-0.00000000000000000000000000000000000001"
+        );
+
+        for (precision, scale) in [(0, 0), (39, 38), (12, 13)] {
+            payload[2] = precision;
+            payload[3] = scale;
+            assert!(matches!(
+                decode_variant_payload(&payload).await,
+                Err(Error::Protocol(_))
+            ));
+            let ty = TypeInfo::VarLenSizedPrecision {
+                ty: VarLenType::Decimaln,
+                size: 17,
+                precision,
+                scale,
+            };
+            let value = ColumnData::Numeric(Some(Numeric::new_with_scale(1, scale)));
+            assert!(matches!(
+                VariantData::from_typed(ty, value),
+                Err(Error::BulkInput(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn ssvariant_decimal_rejects_magnitudes_over_38_digits() {
+        for magnitude in [10u128.pow(38), 1u128 << 127, u128::MAX] {
+            let mut payload = vec![VarLenType::Decimaln as u8, 2, 38, 38, 0];
+            payload.extend_from_slice(&magnitude.to_le_bytes());
+            assert!(matches!(
+                decode_variant_payload(&payload).await,
+                Err(Error::Protocol(_))
+            ));
+        }
     }
 
     #[tokio::test]

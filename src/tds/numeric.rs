@@ -12,6 +12,9 @@ pub use rust_decimal::Decimal;
 use std::cmp::{Ordering, PartialEq};
 use std::fmt::{self, Debug, Display, Formatter};
 
+/// The most digits SQL Server stores in a decimal / numeric.
+pub(crate) const MAX_NUMERIC_PRECISION: u8 = 38;
+
 /// Represent a sql Decimal / Numeric type. It is stored in a i128 and has a
 /// maximum precision of 38 decimals.
 ///
@@ -27,11 +30,10 @@ impl Numeric {
     /// Creates a new Numeric value.
     ///
     /// # Panic
-    /// It will panic if the scale exceed 37.
+    ///
+    /// Panics if `scale` exceeds 38.
     pub fn new_with_scale(value: i128, scale: u8) -> Self {
-        // scale cannot exceed 37 since a
-        // max precision of 38 is possible here.
-        assert!(scale < 38);
+        assert!(scale <= MAX_NUMERIC_PRECISION);
 
         Numeric { value, scale }
     }
@@ -92,7 +94,11 @@ impl Numeric {
         }
     }
 
-    pub(crate) async fn decode<R>(src: &mut R, scale: u8) -> crate::Result<Option<Self>>
+    pub(crate) async fn decode<R>(
+        src: &mut R,
+        precision: u8,
+        scale: u8,
+    ) -> crate::Result<Option<Self>>
     where
         R: SqlReadBytes + Unpin,
     {
@@ -119,6 +125,12 @@ impl Numeric {
                 let byte = src.read_u8().await?;
                 raw |= (byte as u128) << (8 * idx);
             }
+            // Check the unsigned magnitude before converting it to a signed value.
+            if raw >= 10u128.pow(precision.into()) {
+                return Err(Error::Protocol(
+                    format!("decimal/numeric value exceeds declared precision {precision}").into(),
+                ));
+            }
             let value = raw as i128 * sign;
 
             Ok(Some(Numeric::new_with_scale(value, scale)))
@@ -128,6 +140,17 @@ impl Numeric {
 
 impl Encode<BytesMut> for Numeric {
     fn encode(self, dst: &mut BytesMut) -> crate::Result<()> {
+        // An i128 can hold 39 digits, one more than SQL Server accepts.
+        let precision = self.precision();
+        if precision > MAX_NUMERIC_PRECISION {
+            return Err(Error::Conversion(
+                format!(
+                    "numeric value needs {precision} digits, SQL Server allows {MAX_NUMERIC_PRECISION}"
+                )
+                .into(),
+            ));
+        }
+
         dst.put_u8(self.len());
 
         if self.value < 0 {
@@ -200,28 +223,25 @@ impl From<Numeric> for u128 {
 
 impl PartialEq for Numeric {
     fn eq(&self, other: &Self) -> bool {
-        match self.scale.cmp(&other.scale) {
-            Ordering::Greater => {
-                10i128.pow((self.scale - other.scale) as u32) * other.value == self.value
-            }
-            Ordering::Less => {
-                10i128.pow((other.scale - self.scale) as u32) * self.value == other.value
-            }
-            Ordering::Equal => self.value == other.value,
-        }
+        let (lower_scale, higher_scale) = match self.scale.cmp(&other.scale) {
+            Ordering::Greater => (other, self),
+            Ordering::Less => (self, other),
+            Ordering::Equal => return self.value == other.value,
+        };
+        let factor = 10i128.pow((higher_scale.scale - lower_scale.scale) as u32);
+        lower_scale.value.checked_mul(factor) == Some(higher_scale.value)
     }
 }
 
 #[cfg(feature = "rust_decimal")]
 mod decimal {
     use super::{Decimal, Numeric};
-    use crate::ColumnData;
+    use crate::{ColumnData, Error};
 
-    from_sql!(Decimal: ColumnData::Numeric(ref num) => num.map(|num| {
-        Decimal::from_i128_with_scale(
-            num.value(),
-            num.scale() as u32,
-        )})
+    from_sql!(Decimal: ColumnData::Numeric(ref num) => num
+        .map(|num| Decimal::try_from_i128_with_scale(num.value(), num.scale().into()))
+        .transpose()
+        .map_err(|err| Error::Conversion(err.to_string().into()))?
     );
 
     to_sql!(self_,
@@ -330,6 +350,63 @@ mod tests {
     }
 
     #[test]
+    fn encoding_more_than_38_digits_is_a_conversion_error() {
+        let limit = 10i128.pow(38);
+
+        for (value, scale) in [
+            (limit, 0),
+            (limit, 37),
+            (limit, 38),
+            (-limit, 38),
+            (i128::MAX, 0),
+            (i128::MIN, 0),
+        ] {
+            let mut buf = BytesMut::new();
+            let err = Numeric::new_with_scale(value, scale)
+                .encode(&mut buf)
+                .expect_err("39 digits must fail");
+
+            assert!(matches!(err, Error::Conversion(_)), "{err:?}");
+            assert!(buf.is_empty());
+        }
+
+        for (value, scale) in [(limit - 1, 0), (1 - limit, 37), (limit - 1, 38)] {
+            Numeric::new_with_scale(value, scale)
+                .encode(&mut BytesMut::new())
+                .unwrap_or_else(|e| panic!("{value} at scale {scale}: {e}"));
+        }
+    }
+
+    #[test]
+    fn numeric_eq_does_not_wrap_at_scale_38() {
+        let integer = Numeric::new_with_scale(3, 0);
+        let wrapped = Numeric::new_with_scale(3i128.wrapping_mul(10i128.pow(38)), 38);
+        assert_ne!(integer, wrapped);
+        assert_ne!(wrapped, integer);
+    }
+
+    #[cfg(feature = "rust_decimal")]
+    #[test]
+    fn decimal_out_of_range_returns_conversion_error() {
+        use crate::{ColumnData, FromSql, FromSqlOwned};
+
+        for num in [
+            Numeric::new_with_scale(1, 38),
+            Numeric::new_with_scale(1 << 96, 0),
+        ] {
+            let data = ColumnData::Numeric(Some(num));
+            assert!(matches!(
+                Decimal::from_sql(&data),
+                Err(Error::Conversion(_))
+            ));
+            assert!(matches!(
+                Decimal::from_sql_owned(data),
+                Err(Error::Conversion(_))
+            ));
+        }
+    }
+
+    #[test]
     fn numeric_to_f64() {
         assert_eq!(f64::from(Numeric::new_with_scale(57705, 2)), 577.05);
     }
@@ -375,6 +452,7 @@ mod tests {
             (Numeric::new_with_scale(1, 19), 19, 9),
             (Numeric::new_with_scale(1, 28), 28, 13),
             (Numeric::new_with_scale(1, 37), 37, 17),
+            (Numeric::new_with_scale(1, 38), 38, 17),
         ];
 
         for (numeric, precision, len) in cases {

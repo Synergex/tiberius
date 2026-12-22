@@ -52,6 +52,8 @@ where
 
     /// Adds a new row to the bulk insert, flushing only when having a full packet of data.
     ///
+    /// If encoding fails, the row is discarded and previously buffered rows are preserved.
+    ///
     /// # Warning
     ///
     /// After the last row, [`finalize`] must be called to flush the buffered
@@ -59,9 +61,13 @@ where
     ///
     /// [`finalize`]: #method.finalize
     pub async fn send(&mut self, row: TokenRow<'a>) -> crate::Result<()> {
+        let row_start = self.buf.len();
         let mut buf_with_columns = BytesMutWithDataColumns::new(&mut self.buf, &self.columns);
 
-        row.encode(&mut buf_with_columns)?;
+        if let Err(err) = row.encode(&mut buf_with_columns) {
+            self.buf.truncate(row_start);
+            return Err(err);
+        }
         self.write_packets().await?;
 
         Ok(())

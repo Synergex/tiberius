@@ -125,7 +125,7 @@ features = ["log"]
 version = "0.1"
 
 [dependencies.rust_decimal]
-version = "1.6"
+version = "1.13"
 optional = true
 
 [dependencies.bigdecimal_]
