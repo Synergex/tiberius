@@ -661,6 +661,16 @@ mod tests {
         buf
     }
 
+    #[tokio::test]
+    async fn rpc_param_with_invalid_numeric_scale_is_a_protocol_error() {
+        // Unnamed parameter, no flags, numeric(39,39), five-byte value of 1.
+        let params = BytesMut::from(&[0, 0, 0x6C, 5, 39, 39, 5, 1, 1, 0, 0, 0][..]);
+        let err = decode_rpc_params(params)
+            .await
+            .expect_err("scale 39 must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    }
+
     #[test]
     fn attention_interleaved_with_multi_packet_sql_batch_discards_pending() {
         let mut codec = TdsCodec::new();

@@ -1039,3 +1039,41 @@ where
         .send(TdsBackendMessage::Token(BackendToken::DoneProc(done)))
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{numeric::Numeric, tds::codec::Encode};
+    use bytes::BytesMut;
+
+    #[test]
+    fn null_numeric_output_param_rejects_invalid_explicit_metadata() {
+        for (precision, scale) in [(0, 0), (39, 2), (12, 13)] {
+            let err = OutputParameter::new("@out", ColumnData::Numeric(None))
+                .with_type_info(TypeInfo::VarLenSizedPrecision {
+                    ty: VarLenType::Numericn,
+                    size: 17,
+                    precision,
+                    scale,
+                })
+                .into_token()
+                .encode(&mut BytesMut::new())
+                .expect_err("invalid numeric metadata must fail even for NULL");
+            assert!(matches!(err, crate::Error::Conversion(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn inferred_numeric_output_param_is_limited_to_38_digits() {
+        let encode = |num| {
+            OutputParameter::new("@out", ColumnData::Numeric(Some(num)))
+                .into_token()
+                .encode(&mut BytesMut::new())
+        };
+
+        let limit = 10i128.pow(38);
+        encode(Numeric::new_with_scale(limit - 1, 38)).expect("38 digits fit");
+        let err = encode(Numeric::new_with_scale(limit, 38)).expect_err("39 digits must fail");
+        assert!(matches!(err, crate::Error::Conversion(_)), "{err:?}");
+    }
+}

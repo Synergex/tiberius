@@ -39,6 +39,11 @@ impl Collation {
 
     /// return an encoding for a given collation
     pub fn encoding(&self) -> crate::Result<&'static Encoding> {
+        const UTF8_FLAG: u32 = 1 << 26;
+        if self.info & UTF8_FLAG != 0 {
+            return Ok(encoding_rs::UTF_8);
+        }
+
         let res = if self.sort_id == 0 {
             lcid_to_encoding(self.lcid())
         } else {

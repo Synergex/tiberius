@@ -1,7 +1,11 @@
 use asynchronous_codec::BytesMut;
 use bytes::BufMut;
 
-use crate::{tds::Collation, xml::XmlSchema, Error, SqlReadBytes};
+use crate::{
+    tds::{numeric::MAX_NUMERIC_PRECISION, Collation},
+    xml::XmlSchema,
+    Error, SqlReadBytes,
+};
 use std::{convert::TryFrom, sync::Arc, usize};
 
 use super::Encode;
@@ -13,6 +17,11 @@ pub enum TypeLength {
     Limited(u16),
     /// Unlimited, stored in the heap outside of the row.
     Max,
+}
+
+/// Whether SQL Server allows `numeric(precision, scale)`.
+pub(crate) fn valid_numeric_metadata(precision: u8, scale: u8) -> bool {
+    (1..=MAX_NUMERIC_PRECISION).contains(&precision) && scale <= precision
 }
 
 /// Describes a type of a column.
@@ -238,6 +247,11 @@ impl Encode<BytesMut> for TypeInfo {
                 precision,
                 scale,
             } => {
+                if !valid_numeric_metadata(precision, scale) {
+                    return Err(Error::Conversion(
+                        format!("invalid type numeric({precision},{scale})").into(),
+                    ));
+                }
                 dst.put_u8(ty as u8);
                 dst.put_u8(size as u8);
                 dst.put_u8(precision);
@@ -418,6 +432,12 @@ impl TypeInfo {
                         let precision = src.read_u8().await?;
                         let scale = src.read_u8().await?;
 
+                        if !valid_numeric_metadata(precision, scale) {
+                            return Err(Error::Protocol(
+                                format!("invalid type numeric({precision},{scale})").into(),
+                            ));
+                        }
+
                         TypeInfo::VarLenSizedPrecision {
                             size: len,
                             ty,
@@ -505,6 +525,36 @@ mod tests {
                 .expect("decode must succeed");
 
             assert_eq!(nti, ti)
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_metadata_outside_the_allowed_range_is_a_protocol_error() {
+        for ty in [
+            VarLenType::Decimal,
+            VarLenType::Numeric,
+            VarLenType::Decimaln,
+            VarLenType::Numericn,
+        ] {
+            for (precision, scale) in [(0, 0), (39, 38), (39, 39), (12, 13), (255, 255)] {
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(&[ty as u8, 17, precision, scale]);
+
+                let err = TypeInfo::decode(&mut buf.into_sql_read_bytes())
+                    .await
+                    .expect_err("invalid numeric metadata must fail");
+
+                assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+            }
+
+            for (precision, scale) in [(1, 0), (38, 0), (38, 38)] {
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(&[ty as u8, 17, precision, scale]);
+
+                TypeInfo::decode(&mut buf.into_sql_read_bytes())
+                    .await
+                    .unwrap_or_else(|e| panic!("numeric({precision},{scale}): {e}"));
+            }
         }
     }
 
