@@ -148,6 +148,20 @@ test_bulk_type!(varchar_limited(
     vec!["aaaaaaaaaaaaaaaaaaaaaaa"; 1000].into_iter()
 ));
 
+test_bulk_type!(money_f64("MONEY", 100, (0..100).map(|i| i as f64 / 4.0)));
+
+test_bulk_type!(money_numeric(
+    "MONEY",
+    100,
+    (0..100).map(|i| Numeric::new_with_scale(i128::from(i64::MAX - i), 4))
+));
+
+test_bulk_type!(smallmoney_numeric(
+    "SMALLMONEY",
+    100,
+    (0..100).map(|i| Numeric::new_with_scale(i128::from(i32::MIN + i), 4))
+));
+
 // Values below one fill a numeric(s,s) column, whose declared size leaves no
 // room for an integer digit. Run from the largest value each column holds.
 test_bulk_type!(numeric_9_9(
@@ -279,3 +293,62 @@ test_bulk_type!(datetime2_7(
     100,
     vec![DateTime::from_timestamp(1658524194, 123456789); 100].into_iter()
 ));
+
+#[test_on_runtimes]
+async fn bulk_load_copies_fetched_money_exactly<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let table = format!("##{}", random_table().await);
+    let columns = "a, b, c, d, e";
+    conn.execute(
+        format!(
+            "CREATE TABLE {table} (id INT IDENTITY PRIMARY KEY, a MONEY NOT NULL, b MONEY NULL, \
+             c SMALLMONEY NOT NULL, d SMALLMONEY NULL, e SQL_VARIANT NULL)"
+        ),
+        &[],
+    )
+    .await?;
+    conn.execute(
+        format!(
+            "INSERT INTO {table} ({columns}) VALUES \
+             (922337203685477.5807, -922337203685477.5808, 214748.3647, -214748.3648, \
+              CAST(900719925474.0993 AS money)), \
+             (0.5, NULL, -0.5, NULL, NULL)"
+        ),
+        &[],
+    )
+    .await?;
+
+    let rows = conn
+        .query(format!("SELECT {columns} FROM {table} ORDER BY id"), &[])
+        .await?
+        .into_first_result()
+        .await?;
+
+    let mut req = conn.bulk_insert(&table).await?;
+    for row in rows {
+        let mut copy = TokenRow::new();
+        for value in row {
+            copy.push(value);
+        }
+        req.send(copy).await?;
+    }
+    assert_eq!(2, req.finalize().await?.total());
+
+    let row = conn
+        .query(
+            format!(
+                "SELECT COUNT(*) FROM {table} a JOIN {table} b ON b.id = a.id + 2 \
+                 WHERE EXISTS (SELECT a.a, a.b, a.c, a.d, a.e INTERSECT SELECT b.a, b.b, b.c, b.d, b.e)"
+            ),
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?
+        .unwrap();
+    assert_eq!(Some(2), row.get(0));
+
+    Ok(())
+}

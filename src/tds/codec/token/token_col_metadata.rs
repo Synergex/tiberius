@@ -49,6 +49,10 @@ impl<'a> Display for MetaDataColumn<'a> {
                 VarLenType::Timen => write!(f, "time")?,
                 VarLenType::Datetime2 => write!(f, "datetime2({})", ctx.len())?,
                 VarLenType::Datetimen => write!(f, "datetime")?,
+                VarLenType::Money => match ctx.len() {
+                    4 => write!(f, "smallmoney")?,
+                    _ => write!(f, "money")?,
+                },
                 VarLenType::DatetimeOffsetn => write!(f, "datetimeoffset")?,
                 VarLenType::BigVarBin => {
                     if ctx.len() <= 8000 {
@@ -136,10 +140,10 @@ impl BaseMetaDataColumn {
                 FixedLenType::Int4 => ColumnData::I32(None),
                 FixedLenType::Datetime4 => ColumnData::SmallDateTime(None),
                 FixedLenType::Float4 => ColumnData::F32(None),
-                FixedLenType::Money => ColumnData::F64(None),
+                FixedLenType::Money => ColumnData::Numeric(None),
                 FixedLenType::Datetime => ColumnData::DateTime(None),
                 FixedLenType::Float8 => ColumnData::F64(None),
-                FixedLenType::Money4 => ColumnData::F32(None),
+                FixedLenType::Money4 => ColumnData::Numeric(None),
                 FixedLenType::Int8 => ColumnData::I64(None),
             },
             TypeInfo::VarLenSized(cx) => match cx.r#type() {
@@ -159,7 +163,7 @@ impl BaseMetaDataColumn {
                     4 => ColumnData::F32(None),
                     _ => ColumnData::F64(None),
                 },
-                VarLenType::Money => ColumnData::F64(None),
+                VarLenType::Money => ColumnData::Numeric(None),
                 VarLenType::Datetimen => ColumnData::DateTime(None),
                 VarLenType::Daten => ColumnData::Date(None),
                 VarLenType::Timen => ColumnData::Time(None),
@@ -192,7 +196,7 @@ impl BaseMetaDataColumn {
                 VarLenType::Numeric => ColumnData::Numeric(None),
                 VarLenType::Numericn => ColumnData::Numeric(None),
                 VarLenType::Floatn => ColumnData::F32(None),
-                VarLenType::Money => ColumnData::F64(None),
+                VarLenType::Money => ColumnData::Numeric(None),
                 VarLenType::Datetimen => ColumnData::DateTime(None),
                 VarLenType::Daten => ColumnData::Date(None),
                 VarLenType::Timen => ColumnData::Time(None),

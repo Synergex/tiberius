@@ -1819,6 +1819,33 @@ where
 }
 
 #[test_on_runtimes]
+async fn decimal_to_f64_rounds_once<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let row = conn
+        .query(
+            "SELECT CAST(360287970189641 AS decimal(17,2)),
+                    CAST(10.0827 AS decimal(6,4)),
+                    CAST(999999999999999.99 AS decimal(17,2)),
+                    CAST(-999999999999999.99 AS decimal(17,2)),
+                    CAST(NULL AS decimal(17,2))",
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?
+        .unwrap();
+
+    assert_eq!(row.get::<f64, _>(0), Some(360_287_970_189_641.0));
+    assert_eq!(row.get::<f64, _>(1), Some(10.0827));
+    assert_eq!(row.get::<f64, _>(2), Some(1e15));
+    assert_eq!(row.get::<f64, _>(3), Some(-1e15));
+    assert_eq!(row.get::<f64, _>(4), None);
+    Ok(())
+}
+
+#[test_on_runtimes]
 async fn numeric_type_u32_presentation<S>(mut conn: tiberius::Client<S>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -2769,6 +2796,65 @@ where
     assert_eq!(Some(2.33), row.get(1));
     assert_eq!(Some(4.56), row.get(2));
     assert_eq!(Some(5.67), row.get(3));
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn money_is_exact<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for (ty, text) in [
+        ("money", "922337203685477.5807"),
+        ("money", "-922337203685477.5808"),
+        ("money", "900719925474.0993"),
+        ("money", "-0.5000"),
+        ("money", "123.4500"),
+        ("smallmoney", "214748.3647"),
+        ("smallmoney", "-214748.3648"),
+    ] {
+        let row = conn
+            .query(
+                format!("SELECT CAST({text} AS {ty}), CAST(CAST({text} AS {ty}) AS sql_variant)"),
+                &[],
+            )
+            .await?
+            .into_row()
+            .await?
+            .unwrap();
+
+        let value: Numeric = row.get(0).unwrap();
+        assert_eq!(value.to_string(), text);
+        assert_eq!(row.get::<f64, _>(0), Some(text.parse().unwrap()));
+
+        let variant: &VariantData<'static> = row.get(1).unwrap();
+        let (_, value) = variant.decode_typed().await?;
+        assert_eq!(value, ColumnData::Numeric(Some(row.get(0).unwrap())));
+    }
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn null_money_reads_as_null<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for columns in [2, 20] {
+        let list = "CAST(NULL AS money), CAST(NULL AS smallmoney), ".repeat(columns / 2);
+        let row = conn
+            .query(format!("SELECT {list}1"), &[])
+            .await?
+            .into_row()
+            .await?
+            .unwrap();
+
+        for i in 0..columns {
+            assert_eq!(None, row.get::<Numeric, _>(i));
+            assert_eq!(None, row.get::<f64, _>(i));
+        }
+    }
 
     Ok(())
 }

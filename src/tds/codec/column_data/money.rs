@@ -1,18 +1,20 @@
-use crate::{error::Error, sql_read_bytes::SqlReadBytes, ColumnData};
+use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Numeric, ColumnData};
+
+pub(crate) const SCALE: u8 = 4;
 
 pub(crate) async fn decode<R>(src: &mut R, len: u8) -> crate::Result<ColumnData<'static>>
 where
     R: SqlReadBytes + Unpin,
 {
-    let res = match len {
-        0 => ColumnData::F64(None),
-        4 => ColumnData::F64(Some(src.read_i32_le().await? as f64 / 1e4)),
-        8 => ColumnData::F64(Some({
-            let high = src.read_i32_le().await? as i64;
-            let low = src.read_u32_le().await? as f64;
+    let raw = match len {
+        0 => None,
+        4 => Some(i64::from(src.read_i32_le().await?)),
+        8 => Some({
+            let high = i64::from(src.read_i32_le().await?);
+            let low = i64::from(src.read_u32_le().await?);
 
-            ((high << 32) as f64 + low) / 1e4
-        })),
+            (high << 32) | low
+        }),
         _ => {
             return Err(Error::Protocol(
                 format!("money: length of {} is invalid", len).into(),
@@ -20,5 +22,7 @@ where
         }
     };
 
-    Ok(res)
+    Ok(ColumnData::Numeric(
+        raw.map(|raw| Numeric::new_with_scale(raw.into(), SCALE)),
+    ))
 }

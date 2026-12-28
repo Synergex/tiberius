@@ -205,7 +205,19 @@ impl Eq for Numeric {}
 
 impl From<Numeric> for f64 {
     fn from(n: Numeric) -> f64 {
-        n.dec_part() as f64 / n.pow_scale() as f64 + n.int_part() as f64
+        if n.scale == 0 {
+            return n.value as f64;
+        }
+
+        const EXACT_LIMIT: u128 = 1 << f64::MANTISSA_DIGITS;
+        let divisor = n.pow_scale();
+        if n.value.unsigned_abs() <= EXACT_LIMIT && divisor as u128 <= EXACT_LIMIT {
+            n.value as f64 / divisor as f64
+        } else {
+            n.to_string()
+                .parse()
+                .expect("Numeric displays as a decimal")
+        }
     }
 }
 
@@ -409,6 +421,11 @@ mod tests {
     #[test]
     fn numeric_to_f64() {
         assert_eq!(f64::from(Numeric::new_with_scale(57705, 2)), 577.05);
+        assert_eq!(f64::from(Numeric::new_with_scale(100827, 4)), 10.0827);
+        assert_eq!(
+            f64::from(Numeric::new_with_scale(36_028_797_018_964_100, 2)),
+            360_287_970_189_641.0
+        );
     }
 
     #[test]

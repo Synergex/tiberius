@@ -380,12 +380,39 @@ fn rescale_datetime_offset(dto: DateTimeOffset, target_scale: u8) -> crate::Resu
     Ok(DateTimeOffset::new(dt2, dto.offset()))
 }
 
-fn encode_variant_money_bytes(value: f64, len: usize) -> crate::Result<Vec<u8>> {
-    if !value.is_finite() {
-        return Err(crate::Error::BulkInput("money: invalid value".into()));
+fn scaled_money(value: &ColumnData<'_>) -> crate::Result<i64> {
+    match value {
+        ColumnData::F64(Some(value)) if value.is_finite() => {
+            let scaled = (value * 10_000.0).round();
+            if scaled.abs() >= i64::MAX as f64 {
+                return Err(crate::Error::BulkInput(
+                    "money: value exceeds money range".into(),
+                ));
+            }
+            if scaled.abs() >= (1_u64 << f64::MANTISSA_DIGITS) as f64 {
+                let whole = *value as i64 * 10_000;
+                return Ok(whole + (value.fract() * 10_000.0).round() as i64);
+            }
+            Ok(scaled as i64)
+        }
+        ColumnData::Numeric(Some(num)) if num.scale() != money::SCALE => {
+            Err(crate::Error::BulkInput(
+                format!(
+                    "numeric scale mismatch: expected {} got {}",
+                    money::SCALE,
+                    num.scale()
+                )
+                .into(),
+            ))
+        }
+        ColumnData::Numeric(Some(num)) => i64::try_from(num.value())
+            .map_err(|_| crate::Error::BulkInput("money: value exceeds money range".into())),
+        _ => Err(crate::Error::BulkInput("money: invalid value".into())),
     }
+}
 
-    let scaled = (value * 10_000.0).round() as i64;
+fn encode_variant_money_bytes(value: &ColumnData<'_>, len: usize) -> crate::Result<Vec<u8>> {
+    let scaled = scaled_money(value)?;
     let mut buf = BytesMut::new();
     match len {
         4 => {
@@ -564,18 +591,24 @@ fn encode_variant_payload(ty: TypeInfo, value: ColumnData<'_>) -> crate::Result<
             value_bytes.put_f64_le(val);
             FixedLenType::Float8 as u8
         }
-        (ColumnData::F64(Some(val)), TypeInfo::FixedLen(FixedLenType::Money)) => {
-            value_bytes.extend_from_slice(&encode_variant_money_bytes(val, 8)?);
+        (
+            val @ (ColumnData::F64(_) | ColumnData::Numeric(_)),
+            TypeInfo::FixedLen(FixedLenType::Money),
+        ) => {
+            value_bytes.extend_from_slice(&encode_variant_money_bytes(&val, 8)?);
             FixedLenType::Money as u8
         }
-        (ColumnData::F64(Some(val)), TypeInfo::FixedLen(FixedLenType::Money4)) => {
-            value_bytes.extend_from_slice(&encode_variant_money_bytes(val, 4)?);
+        (
+            val @ (ColumnData::F64(_) | ColumnData::Numeric(_)),
+            TypeInfo::FixedLen(FixedLenType::Money4),
+        ) => {
+            value_bytes.extend_from_slice(&encode_variant_money_bytes(&val, 4)?);
             FixedLenType::Money4 as u8
         }
-        (ColumnData::F64(Some(val)), TypeInfo::VarLenSized(ctx))
+        (val @ (ColumnData::F64(_) | ColumnData::Numeric(_)), TypeInfo::VarLenSized(ctx))
             if ctx.r#type() == VarLenType::Money =>
         {
-            value_bytes.extend_from_slice(&encode_variant_money_bytes(val, ctx.len())?);
+            value_bytes.extend_from_slice(&encode_variant_money_bytes(&val, ctx.len())?);
             VarLenType::Money as u8
         }
         (ColumnData::Guid(Some(uuid)), TypeInfo::VarLenSized(ctx))
@@ -1425,11 +1458,17 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
             (ColumnData::F64(Some(val)), Some(TypeInfo::FixedLen(FixedLenType::Float8))) => {
                 dst.put_f64_le(val);
             }
-            (ColumnData::F64(Some(val)), Some(TypeInfo::FixedLen(FixedLenType::Money))) => {
-                encode_money(dst, val, 8)?;
+            (
+                val @ (ColumnData::F64(Some(_)) | ColumnData::Numeric(Some(_))),
+                Some(TypeInfo::FixedLen(FixedLenType::Money)),
+            ) => {
+                encode_money(dst, &val, 8)?;
             }
-            (ColumnData::F64(Some(val)), Some(TypeInfo::FixedLen(FixedLenType::Money4))) => {
-                encode_money(dst, val, 4)?;
+            (
+                val @ (ColumnData::F64(Some(_)) | ColumnData::Numeric(Some(_))),
+                Some(TypeInfo::FixedLen(FixedLenType::Money4)),
+            ) => {
+                encode_money(dst, &val, 4)?;
             }
             (ColumnData::F64(opt), Some(TypeInfo::VarLenSized(vlc)))
                 if vlc.r#type() == VarLenType::Floatn =>
@@ -1441,15 +1480,16 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                     dst.put_u8(0);
                 }
             }
-            (ColumnData::F64(opt), Some(TypeInfo::VarLenSized(vlc)))
-                if vlc.r#type() == VarLenType::Money =>
-            {
-                if let Some(val) = opt {
+            (
+                val @ (ColumnData::F64(_) | ColumnData::Numeric(_)),
+                Some(TypeInfo::VarLenSized(vlc)),
+            ) if vlc.r#type() == VarLenType::Money => {
+                if val.is_null() {
+                    dst.put_u8(0);
+                } else {
                     let len = vlc.len();
                     dst.put_u8(len as u8);
-                    encode_money(dst, val, len)?;
-                } else {
-                    dst.put_u8(0);
+                    encode_money(dst, &val, len)?;
                 }
             }
             (ColumnData::F64(Some(val)), None) => {
@@ -2138,14 +2178,10 @@ fn encode_tvp_value<'a>(
 
 fn encode_money<'a>(
     dst: &mut BytesMutWithTypeInfo<'a>,
-    value: f64,
+    value: &ColumnData<'_>,
     len: usize,
 ) -> crate::Result<()> {
-    if !value.is_finite() {
-        return Err(crate::Error::BulkInput("money: invalid value".into()));
-    }
-
-    let scaled = (value * 10_000.0).round() as i64;
+    let scaled = scaled_money(value)?;
     match len {
         4 => {
             if scaled < i32::MIN as i64 || scaled > i32::MAX as i64 {
@@ -3140,12 +3176,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn money_with_varlen_money() {
-        test_round_trip(
+    async fn money_round_trips_exactly() {
+        let varlen = |len| TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, len, None));
+        let money = |raw| ColumnData::Numeric(Some(Numeric::new_with_scale(raw, 4)));
+
+        for raw in [
+            0,
+            1,
+            -1,
+            15_000,
+            -5_000,
+            4_294_967_295,
+            -4_294_967_296,
+            9_007_199_254_740_993,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let value = money(raw.into());
+            test_round_trip(varlen(8), value.clone()).await;
+            test_round_trip(TypeInfo::FixedLen(FixedLenType::Money), value).await;
+        }
+
+        for raw in [0, 15_000, -5_000, i32::MAX, i32::MIN] {
+            let value = money(raw.into());
+            test_round_trip(varlen(4), value.clone()).await;
+            test_round_trip(TypeInfo::FixedLen(FixedLenType::Money4), value).await;
+        }
+
+        for len in [4, 8] {
+            test_round_trip(varlen(len), ColumnData::Numeric(None)).await;
+        }
+    }
+
+    #[test]
+    fn money_encodes_f64_and_numeric_alike() {
+        for ty in [
+            TypeInfo::FixedLen(FixedLenType::Money),
+            TypeInfo::FixedLen(FixedLenType::Money4),
+            TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 4, None)),
             TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
-            ColumnData::F64(Some(12.3456)),
-        )
-        .await;
+        ] {
+            let encode = |value: ColumnData<'_>| {
+                let mut buf = BytesMut::new();
+                let mut dst = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ty);
+                value.encode(&mut dst).map(|_| buf)
+            };
+            let numeric = |value, scale| {
+                encode(ColumnData::Numeric(Some(Numeric::new_with_scale(
+                    value, scale,
+                ))))
+            };
+
+            assert_eq!(
+                encode(ColumnData::F64(Some(-12.3456))).unwrap(),
+                numeric(-123_456, 4).unwrap()
+            );
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e15, -1e15] {
+                assert!(matches!(
+                    encode(ColumnData::F64(Some(value))),
+                    Err(crate::Error::BulkInput(_))
+                ));
+            }
+            assert!(numeric(i128::from(i64::MAX) + 1, 4).is_err());
+            assert!(numeric(123, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn money_f64_boundaries() {
+        let scale = |value| scaled_money(&ColumnData::F64(Some(value)));
+        let limit = 922_337_203_685_477.5;
+        let raw = 9_223_372_036_854_775_000;
+        assert_eq!(scale(limit).unwrap(), raw);
+        assert_eq!(scale(-limit).unwrap(), -raw);
+        assert!(scale(limit + 0.125).is_err());
+        assert!(scale(-limit - 0.125).is_err());
+    }
+
+    #[tokio::test]
+    async fn ssvariant_money_round_trips_exactly() {
+        for (ty, raw) in [
+            (FixedLenType::Money, i64::MAX),
+            (FixedLenType::Money, i64::MIN),
+            (FixedLenType::Money, 9_007_199_254_740_993),
+            (FixedLenType::Money4, i32::MAX.into()),
+            (FixedLenType::Money4, i32::MIN.into()),
+        ] {
+            let ty = TypeInfo::FixedLen(ty);
+            let value = ColumnData::Numeric(Some(Numeric::new_with_scale(raw.into(), 4)));
+            let variant = VariantData::from_typed(ty.clone(), value.clone()).unwrap();
+            assert_eq!(variant.decode_typed().await.unwrap(), (ty, value));
+        }
     }
 
     #[tokio::test]
