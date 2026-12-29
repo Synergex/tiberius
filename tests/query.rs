@@ -2841,16 +2841,15 @@ async fn null_money_reads_as_null<S>(mut conn: tiberius::Client<S>) -> Result<()
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    for columns in [2, 20] {
-        let list = "CAST(NULL AS money), CAST(NULL AS smallmoney), ".repeat(columns / 2);
-        let row = conn
-            .query(format!("SELECT {list}1"), &[])
-            .await?
-            .into_row()
-            .await?
-            .unwrap();
+    // SQL Server sends a plain ROW for one NULL and an NBCROW for the pair.
+    for sql in [
+        "SELECT CAST(NULL AS money)",
+        "SELECT CAST(NULL AS smallmoney)",
+        "SELECT CAST(NULL AS money), CAST(NULL AS smallmoney)",
+    ] {
+        let row = conn.query(sql, &[]).await?.into_row().await?.unwrap();
 
-        for i in 0..columns {
+        for i in 0..row.len() {
             assert_eq!(None, row.get::<Numeric, _>(i));
             assert_eq!(None, row.get::<f64, _>(i));
         }
