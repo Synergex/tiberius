@@ -3725,3 +3725,45 @@ where
 
     Ok(())
 }
+
+#[test_on_runtimes]
+async fn oem_code_page_collations_match_the_server<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let collations = conn
+        .simple_query(
+            "SELECT CAST(name AS nvarchar(128)) FROM sys.fn_helpcollations() \
+             WHERE COLLATIONPROPERTY(name, 'CodePage') IN (437, 850)",
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    assert_eq!(20, collations.len());
+
+    let every_byte: String = (0..=255).map(|byte| format!("{byte:02X}")).collect();
+
+    for collation in &collations {
+        let collation: &str = collation.get(0).unwrap();
+        let row = conn
+            .simple_query(format!(
+                "DECLARE @t TABLE (v varchar(256) COLLATE {collation}, t text COLLATE {collation}); \
+                 INSERT INTO @t (v) VALUES (0x{every_byte}); \
+                 UPDATE @t SET t = v; \
+                 SELECT v, t, CAST(v AS nvarchar(256)), CAST(v AS varbinary(256)) FROM @t"
+            ))
+            .await?
+            .into_row()
+            .await?
+            .unwrap();
+
+        let stored: &[u8] = row.get(3).unwrap();
+        assert!(stored.iter().copied().eq(0..=255), "{collation}");
+
+        let expected: &str = row.get(2).unwrap();
+        assert_eq!(Some(expected), row.get(0), "{collation}");
+        assert_eq!(Some(expected), row.get(1), "{collation}");
+    }
+
+    Ok(())
+}

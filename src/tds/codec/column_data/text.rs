@@ -23,7 +23,7 @@ where
     let text = match collation {
         // TEXT
         Some(collation) => {
-            let encoder = collation.encoding()?;
+            let code_page = collation.code_page()?;
             let text_len = text_len as usize;
             let mut buf = Vec::with_capacity(text_len);
 
@@ -31,7 +31,7 @@ where
                 buf.push(src.read_u8().await?);
             }
 
-            super::string::decode_code_page(encoder, buf.as_ref()).into_owned()
+            super::string::decode_code_page(code_page, buf.as_ref()).into_owned()
         }
         // NTEXT
         None => {

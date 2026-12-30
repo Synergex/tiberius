@@ -10,6 +10,10 @@
   and now also reads `numeric` and `decimal`, with rounding.
 - Bulk insert into a table with a nullable `money` or `smallmoney` column no
   longer panics.
+- `char`, `varchar` and `text` values with a CP437 or CP850 collation, such as
+  `SQL_Latin1_General_CP850_CI_AS`, can be read and written. Reading one used to
+  fail and leave the connection unusable. `Collation::encoding` still fails for
+  these collations, because `encoding_rs` does not have the code pages.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)

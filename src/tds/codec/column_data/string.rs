@@ -1,21 +1,25 @@
 use std::borrow::Cow;
 
 use byteorder::{ByteOrder, LittleEndian};
-use encoding_rs::Encoding;
 use tracing::{event, Level};
 
-use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Collation, VarLenType};
+use crate::{
+    error::Error,
+    sql_read_bytes::SqlReadBytes,
+    tds::{collation::CodePage, Collation},
+    VarLenType,
+};
 
 /// Decodes text stored in a code page. SQL Server stores char/varchar bytes as
 /// given, so a value can hold bytes its code page cannot map, such as a
 /// double-byte character cut in half. Those become U+FFFD instead of failing,
 /// which would end the connection.
-pub(crate) fn decode_code_page<'a>(encoding: &'static Encoding, bytes: &'a [u8]) -> Cow<'a, str> {
-    let (text, had_errors) = encoding.decode_without_bom_handling(bytes);
+pub(crate) fn decode_code_page<'a>(code_page: CodePage, bytes: &'a [u8]) -> Cow<'a, str> {
+    let (text, had_errors) = code_page.decode(bytes);
     if had_errors {
         event!(
             Level::WARN,
-            encoding = encoding.name(),
+            encoding = code_page.name(),
             "replaced bytes invalid in the column's code page with U+FFFD"
         );
     }
@@ -39,11 +43,11 @@ where
         // Codepages other than UTF
         (Some(buf), BigChar) | (Some(buf), BigVarChar) => {
             let collation = collation.as_ref().unwrap();
-            let encoder = collation.encoding()?;
+            let code_page = collation.code_page()?;
 
             // A borrowed result means the bytes are already the UTF-8 text, so
             // keep the buffer instead of copying it.
-            let transcoded = match decode_code_page(encoder, buf.as_ref()) {
+            let transcoded = match decode_code_page(code_page, buf.as_ref()) {
                 Cow::Owned(text) => Some(text),
                 Cow::Borrowed(_) => None,
             };
@@ -96,8 +100,8 @@ where
     match ty {
         VarLenType::Char | VarLenType::VarChar => {
             let collation = collation.ok_or_else(|| Error::Protocol("varchar: missing collation".into()))?;
-            let encoder = collation.encoding()?;
-            let s = decode_code_page(encoder, buf.as_ref()).into_owned();
+            let code_page = collation.code_page()?;
+            let s = decode_code_page(code_page, buf.as_ref()).into_owned();
             Ok(Some(s.into()))
         }
         _ => Err(Error::Protocol("varchar: unsupported type".into())),
