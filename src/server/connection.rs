@@ -104,6 +104,13 @@ impl<S: NetStream> TdsConnection<S> {
         &mut self.stream
     }
 
+    /// True if input was read from the stream but not yet handled.
+    pub(crate) fn has_buffered_input(&self) -> bool {
+        !self.read_buf.is_empty()
+            || !self.pending_messages.is_empty()
+            || self.codec.has_partial_message()
+    }
+
     /// Mark the connection as secure (TLS enabled).
     pub fn set_secure(&mut self, secure: bool) {
         self.is_secure = secure;

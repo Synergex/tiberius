@@ -33,6 +33,8 @@
   of them arrive together.
 - Bulk insert into a `char` or `varchar` column whose code page is not the
   database's default no longer stores the wrong characters.
+- Server: data sent ahead of the TLS handshake is an error. It used to be handled
+  as if it had arrived encrypted, so anyone on the network could add a login.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)

@@ -57,6 +57,11 @@ impl TdsCodec {
         }
     }
 
+    /// True if only some packets of a message have been decoded.
+    pub(crate) fn has_partial_message(&self) -> bool {
+        self.pending_type.is_some()
+    }
+
     /// Decode a frontend message from the buffer. `None` means that finishing
     /// one takes more bytes than `buf` holds.
     pub fn decode(
