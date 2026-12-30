@@ -26,6 +26,9 @@
   `image`, `sql_variant`, `datetime2` and `datetimeoffset` values, and the
   ORDER, FEDAUTHINFO, FEATUREEXTACK and SESSIONSTATE tokens. Memory is now taken
   as the data arrives, and a length that cannot be valid is an error.
+- Server: a malformed LOGIN7 message is an error. Before logging in, a client
+  could make the server panic, or reserve up to 4 GB of memory. Reserved login
+  flags are now ignored.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)

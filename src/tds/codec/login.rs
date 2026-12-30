@@ -1,4 +1,5 @@
 use super::{Decode, Encode};
+use crate::Error;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use bytes::BytesMut;
 use enumflags2::{bitflags, BitFlags};
@@ -461,6 +462,14 @@ impl<'a> Encode<BytesMut> for LoginMessage<'a> {
     }
 }
 
+/// The `len` bytes of a LOGIN7 message at `offset`, both given by the client.
+fn field(message: &[u8], offset: usize, len: usize) -> crate::Result<&[u8]> {
+    message
+        .get(offset..)
+        .and_then(|rest| rest.get(..len))
+        .ok_or_else(|| Error::Protocol("LOGIN7: a field runs past the end of the message".into()))
+}
+
 impl<'a> Decode<BytesMut> for LoginMessage<'a> {
     fn decode(src: &mut BytesMut) -> crate::Result<Self>
     where
@@ -471,23 +480,20 @@ impl<'a> Decode<BytesMut> for LoginMessage<'a> {
 
         let total_length = cursor.read_u32::<LittleEndian>()?;
 
-        ret.tds_version = cursor
-            .read_u32::<LittleEndian>()?
-            .try_into()
-            .expect("tds_version verification");
+        let tds_version = cursor.read_u32::<LittleEndian>()?;
+        ret.tds_version = tds_version.try_into().map_err(|_| {
+            Error::Protocol(format!("LOGIN7: unknown TDS version {:#010x}", tds_version).into())
+        })?;
         ret.packet_size = cursor.read_u32::<LittleEndian>()?;
         ret.client_prog_ver = cursor.read_u32::<LittleEndian>()?;
         ret.client_pid = cursor.read_u32::<LittleEndian>()?;
         ret.connection_id = cursor.read_u32::<LittleEndian>()?;
 
-        ret.option_flags_1 =
-            BitFlags::from_bits(cursor.read_u8()?).expect("option_flags_1 verification");
-        ret.option_flags_2 =
-            BitFlags::from_bits(cursor.read_u8()?).expect("option_flags_2 verification");
-        ret.type_flags =
-            BitFlags::from_bits(cursor.read_u8()?).expect("type_flags verification");
-        ret.option_flags_3 =
-            BitFlags::from_bits(cursor.read_u8()?).expect("option_flags_3 verification");
+        // Reserved bits are ignored, so a newer client can still log in.
+        ret.option_flags_1 = BitFlags::from_bits_truncate(cursor.read_u8()?);
+        ret.option_flags_2 = BitFlags::from_bits_truncate(cursor.read_u8()?);
+        ret.type_flags = BitFlags::from_bits_truncate(cursor.read_u8()?);
+        ret.option_flags_3 = BitFlags::from_bits_truncate(cursor.read_u8()?);
 
         ret.client_timezone = cursor.read_u32::<LittleEndian>()? as i32;
         ret.client_lcid = cursor.read_u32::<LittleEndian>()?;
@@ -533,7 +539,7 @@ impl<'a> Decode<BytesMut> for LoginMessage<'a> {
                 cursor.read_u16_into::<LittleEndian>(&mut values)?;
                 cursor.set_position(pos);
 
-                String::from_utf16(&values).expect("decode utf16")
+                String::from_utf16(&values)?
             }};
         }
 
@@ -567,23 +573,17 @@ impl<'a> Decode<BytesMut> for LoginMessage<'a> {
             },
             short => short as usize,
         };
-        let sspi = cursor
-            .get_ref()
-            .get(sspi_offset..)
-            .and_then(|rest| rest.get(..sspi_length))
-            .ok_or_else(|| {
-                crate::Error::Protocol("LOGIN7: SSPI data runs past the end of the message".into())
-            })?;
+        let sspi = field(cursor.get_ref(), sspi_offset, sspi_length)?;
         ret.integrated_security = if sspi.is_empty() {
             None
         } else {
             Some(sspi.to_vec())
         };
 
-        if fea_ext_offset != 0 {
+        // Without the flag, the client did not mean the field as an extension.
+        if fea_ext_offset != 0 && ret.option_flags_3.contains(OptionFlag3::ExtensionUsed) {
             cursor.set_position((fea_ext_offset) as u64);
 
-            assert!(ret.option_flags_3.contains(OptionFlag3::ExtensionUsed));
             loop {
                 let fe = cursor.read_u8()?;
                 if fe == FEA_EXT_TERMINATOR {
@@ -601,9 +601,19 @@ impl<'a> Decode<BytesMut> for LoginMessage<'a> {
                         continue;
                     }
                     let token_len = cursor.read_u32::<LittleEndian>()? as usize;
-                    let mut token = vec![0u16; token_len / 2];
-                    cursor.read_u16_into::<LittleEndian>(&mut token)?;
-                    let token = String::from_utf16(&token).expect("decode utf16");
+                    let token_pos = cursor.position() as usize;
+                    let token = field(cursor.get_ref(), token_pos, token_len)?;
+                    if !token_len.is_multiple_of(2) {
+                        return Err(Error::Protocol("LOGIN7: odd FedAuth token length".into()));
+                    }
+                    let token: Vec<_> = token
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .map(|unit| u16::from_le_bytes(*unit))
+                        .collect();
+                    let token = String::from_utf16(&token)?;
+                    cursor.set_position((token_pos + token_len) as u64);
                     let remaining = fea_ext_len.saturating_sub((cursor.position() - pos) as u32);
                     let nonce = if remaining == 32 {
                         let mut a = [0u8; 32];
@@ -630,7 +640,11 @@ impl<'a> Decode<BytesMut> for LoginMessage<'a> {
             }
         }
 
-        assert!(cursor.position() <= total_length as u64);
+        if cursor.position() > total_length as u64 {
+            return Err(Error::Protocol(
+                "LOGIN7: data runs past the length of the message".into(),
+            ));
+        }
 
         Ok(ret)
     }
@@ -735,5 +749,87 @@ mod tests {
         let decoded = LoginMessage::decode(&mut payload).expect("decode should succeed");
 
         assert_eq!(login, decoded);
+    }
+
+    fn encoded(login: LoginMessage<'_>) -> BytesMut {
+        let mut payload = BytesMut::new();
+        login.encode(&mut payload).expect("encode should succeed");
+        payload
+    }
+
+    /// Where the FedAuth token's length is, just before its text.
+    fn token_len_at(payload: &[u8], token: &str) -> usize {
+        let text: Vec<u8> = token.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        payload.windows(text.len()).position(|w| w == text).unwrap() - 4
+    }
+
+    #[test]
+    fn fed_auth_token_lengths_that_cannot_be_valid_are_errors() {
+        let mut login = LoginMessage::new();
+        login.aad_token("fake-aad-token", true, None);
+        let payload = encoded(login);
+        let at = token_len_at(&payload, "fake-aad-token");
+        assert_eq!(payload[at..at + 4], 28u32.to_le_bytes());
+
+        for len in [u32::MAX, u32::MAX - 1, 27, 30] {
+            let mut payload = payload.clone();
+            payload[at..at + 4].copy_from_slice(&len.to_le_bytes());
+            assert!(
+                matches!(LoginMessage::decode(&mut payload), Err(Error::Protocol(_))),
+                "length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_utf16_is_an_error() {
+        let mut login = LoginMessage::new();
+        login.app_name("app");
+        login.aad_token("token", true, None);
+        let payload = encoded(login);
+
+        let app_name_at = u16::from_le_bytes([payload[48], payload[49]]) as usize;
+        for at in [app_name_at, token_len_at(&payload, "token") + 4] {
+            let mut payload = payload.clone();
+            // Half of a surrogate pair.
+            payload[at..at + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+            assert!(matches!(
+                LoginMessage::decode(&mut payload),
+                Err(Error::Utf16)
+            ));
+        }
+    }
+
+    #[test]
+    fn unknown_tds_version_or_short_total_length_is_an_error() {
+        for (at, value) in [(4, 0x7500_0000u32), (0, 10)] {
+            let mut payload = encoded(LoginMessage::new());
+            payload[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(
+                LoginMessage::decode(&mut payload),
+                Err(Error::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn reserved_login_flags_are_ignored() {
+        let login = LoginMessage::new();
+        let mut payload = encoded(login.clone());
+        payload[26] |= 0xce; // type flags
+        payload[27] |= 0xe0; // option flags 3
+
+        assert_eq!(LoginMessage::decode(&mut payload).unwrap(), login);
+    }
+
+    #[test]
+    fn feature_extension_needs_its_flag() {
+        let mut login = LoginMessage::new();
+        login.aad_token("token", true, None);
+        let mut payload = encoded(login);
+        payload[27] &= !(OptionFlag3::ExtensionUsed as u8);
+
+        let decoded = LoginMessage::decode(&mut payload).unwrap();
+        assert!(decoded.fed_auth_ext.is_none());
     }
 }
