@@ -21,6 +21,11 @@
   `SQL_Latin1_General_CP850_CI_AS`, can be read and written. Reading one used to
   fail and leave the connection unusable. `Collation::encoding` still fails for
   these collations, because `encoding_rs` does not have the code pages.
+- A corrupt length from the server no longer panics or reserves gigabytes of
+  memory, which could end the process. This covers MAX, `text`, `ntext`,
+  `image`, `sql_variant`, `datetime2` and `datetimeoffset` values, and the
+  ORDER, FEDAUTHINFO, FEATUREEXTACK and SESSIONSTATE tokens. Memory is now taken
+  as the data arrives, and a length that cannot be valid is an error.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)

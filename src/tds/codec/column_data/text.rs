@@ -1,4 +1,9 @@
-use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Collation, ColumnData};
+use crate::{
+    error::Error,
+    sql_read_bytes::{read_bytes, SqlReadBytes},
+    tds::Collation,
+    ColumnData,
+};
 use futures_util::AsyncReadExt;
 
 pub(crate) async fn decode<R>(
@@ -24,12 +29,7 @@ where
         // TEXT
         Some(collation) => {
             let code_page = collation.code_page()?;
-            let text_len = text_len as usize;
-            let mut buf = Vec::with_capacity(text_len);
-
-            for _ in 0..text_len {
-                buf.push(src.read_u8().await?);
-            }
+            let buf = read_bytes(src, text_len as usize).await?;
 
             super::string::decode_code_page(code_page, buf.as_ref()).into_owned()
         }
@@ -38,12 +38,13 @@ where
             if text_len % 2 != 0 {
                 return Err(Error::Protocol("ntext: odd byte length".into()));
             }
-            let text_len = text_len as usize / 2;
-            let mut buf = Vec::with_capacity(text_len);
-
-            for _ in 0..text_len {
-                buf.push(src.read_u16_le().await?);
-            }
+            let bytes = read_bytes(src, text_len as usize).await?;
+            let buf: Vec<_> = bytes
+                .as_chunks()
+                .0
+                .iter()
+                .map(|unit| u16::from_le_bytes(*unit))
+                .collect();
 
             String::from_utf16_lossy(&buf[..])
         }

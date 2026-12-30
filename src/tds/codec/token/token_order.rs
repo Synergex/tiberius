@@ -16,7 +16,11 @@ impl TokenOrder {
     where
         R: SqlReadBytes + Unpin,
     {
-        let len = src.read_u16_le().await? / 2;
+        let len = src.read_u16_le().await?;
+        if len % 2 != 0 {
+            return Err(Error::Protocol("order: odd byte length".into()));
+        }
+        let len = len / 2;
 
         let mut column_indexes = Vec::with_capacity(len as usize);
 
@@ -39,5 +43,28 @@ impl Encode<BytesMut> for TokenOrder {
             dst.put_u16_le(idx);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
+
+    #[tokio::test]
+    async fn an_odd_length_is_an_error() {
+        let mut wire = BytesMut::new();
+        TokenOrder::new(vec![1, 2]).encode(&mut wire).unwrap();
+        let mut odd = wire.split_off(1);
+        let order = TokenOrder::decode(&mut odd.clone().into_sql_read_bytes())
+            .await
+            .unwrap();
+        assert_eq!(order.column_indexes, [1, 2]);
+
+        odd[0] = 3;
+        assert!(matches!(
+            TokenOrder::decode(&mut odd.into_sql_read_bytes()).await,
+            Err(Error::Protocol(_))
+        ));
     }
 }

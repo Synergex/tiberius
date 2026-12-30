@@ -1,7 +1,6 @@
-use crate::{Error, SqlReadBytes, TokenType};
+use crate::{sql_read_bytes::read_bytes, Error, SqlReadBytes, TokenType};
 use bytes::{BufMut, BytesMut};
 use byteorder::{LittleEndian, ReadBytesExt};
-use futures_util::io::AsyncReadExt;
 use std::io::{Cursor, Read};
 
 #[derive(Debug, Clone)]
@@ -23,8 +22,7 @@ impl TokenSessionState {
         R: SqlReadBytes + Unpin,
     {
         let len = src.read_u32_le().await? as usize;
-        let mut bytes = vec![0u8; len];
-        src.read_exact(&mut bytes).await?;
+        let bytes = read_bytes(src, len).await?;
 
         if len < 5 {
             return Err(Error::Protocol("sessionstate payload too short".into()));
@@ -40,6 +38,9 @@ impl TokenSessionState {
             let mut entry_len = cursor.read_u8()? as usize;
             if entry_len == 0xFF {
                 entry_len = cursor.read_u32::<LittleEndian>()? as usize;
+            }
+            if entry_len > len - cursor.position() as usize {
+                return Err(Error::Protocol("sessionstate entry too long".into()));
             }
             let mut data = vec![0u8; entry_len];
             cursor.read_exact(&mut data)?;
@@ -76,5 +77,48 @@ impl crate::tds::codec::Encode<BytesMut> for TokenSessionState {
         dst.put_u32_le(payload.len() as u32);
         dst.extend(payload);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sql_read_bytes::test_utils::IntoSqlReadBytes, tds::codec::Encode};
+
+    #[tokio::test]
+    async fn entry_lengths_are_checked_against_the_payload() {
+        let mut wire = BytesMut::new();
+        TokenSessionState {
+            sequence_number: 1,
+            status: 1,
+            entries: vec![
+                SessionStateEntry {
+                    id: 1,
+                    data: vec![7; 3],
+                },
+                SessionStateEntry {
+                    id: 2,
+                    data: vec![8; 300],
+                },
+            ],
+        }
+        .encode(&mut wire)
+        .unwrap();
+        let body = wire.split_off(1);
+        let state = TokenSessionState::decode(&mut body.into_sql_read_bytes())
+            .await
+            .unwrap();
+        assert_eq!(state.entries[0].data, [7; 3]);
+        assert_eq!(state.entries[1].data, [8; 300]);
+
+        let mut wire = BytesMut::new();
+        wire.put_u32_le(11);
+        wire.extend_from_slice(&[0; 5]);
+        wire.extend_from_slice(&[1, 0xff]);
+        wire.put_u32_le(u32::MAX);
+        assert!(matches!(
+            TokenSessionState::decode(&mut wire.into_sql_read_bytes()).await,
+            Err(Error::Protocol(_))
+        ));
     }
 }

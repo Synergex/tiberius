@@ -21,6 +21,7 @@ mod xml;
 use super::{valid_numeric_metadata, Encode, FixedLenType, TypeInfo, VarLenContext, VarLenType};
 use crate::tds::time::{Date, DateTime2, DateTimeOffset, Time};
 use crate::{
+    sql_read_bytes::read_bytes,
     tds::{time::DateTime, time::SmallDateTime, xml::XmlData, Collation, Numeric},
     SqlReadBytes,
 };
@@ -1302,10 +1303,7 @@ impl<'a> ColumnData<'a> {
                             .into(),
                         ));
                     }
-                    let mut buf = Vec::with_capacity(len as usize);
-                    for _ in 0..len {
-                        buf.push(src.read_u8().await?);
-                    }
+                    let buf = read_bytes(src, len as usize).await?;
                     ColumnData::Variant(Some(VariantData::new(buf)))
                 }
             }
@@ -3888,6 +3886,57 @@ mod tests {
             let variant = VariantData::from_typed(ty.clone(), value.clone()).unwrap();
             assert!(variant.payload().ends_with(b"Caf\x82"));
             assert_eq!(variant.decode_typed().await.unwrap(), (ty, value));
+        }
+    }
+
+    #[tokio::test]
+    async fn values_shorter_than_their_length_are_errors() {
+        let collation = Some(Collation::new(0x409, 52));
+        let var_len = |ty, collation| {
+            TypeInfo::VarLenSized(VarLenContext::new(ty, i32::MAX as usize, collation))
+        };
+
+        // A text pointer and timestamp, then a length and three bytes of data.
+        let mut lob = vec![16];
+        lob.extend([0; 24]);
+        lob.extend((u32::MAX - 1).to_le_bytes());
+        lob.extend(*b"abc");
+        // One chunk of a MAX value.
+        let mut plp = (u64::MAX - 1).to_le_bytes().to_vec();
+        plp.extend(u32::MAX.to_le_bytes());
+        plp.extend(*b"abc");
+        let mut variant = (u32::MAX - 1).to_le_bytes().to_vec();
+        variant.extend(*b"abc");
+
+        for (ty, wire) in [
+            (var_len(VarLenType::Text, collation), &lob),
+            (var_len(VarLenType::NText, collation), &lob),
+            (var_len(VarLenType::Image, None), &lob),
+            (var_len(VarLenType::BigVarBin, None), &plp),
+            (var_len(VarLenType::BigVarChar, collation), &plp),
+            (
+                TypeInfo::SsVariant(SsVariantInfo { max_len: u32::MAX }),
+                &variant,
+            ),
+        ] {
+            let mut src = BytesMut::from(&wire[..]).into_sql_read_bytes();
+            assert!(ColumnData::decode(&mut src, &ty).await.is_err(), "{ty:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn datetime_lengths_too_short_for_the_date_are_errors() {
+        for (ty, valid_len) in [
+            (VarLenType::Datetime2, 8),
+            (VarLenType::DatetimeOffsetn, 10),
+        ] {
+            let ty = TypeInfo::VarLenSized(VarLenContext::new(ty, 7, None));
+            for len in 1..=u8::MAX {
+                let mut wire = BytesMut::from(&[len][..]);
+                wire.extend_from_slice(&[0; 255]);
+                let result = ColumnData::decode(&mut wire.into_sql_read_bytes(), &ty).await;
+                assert_eq!(result.is_ok(), len == valid_len, "{ty:?} length {len}");
+            }
         }
     }
 }
