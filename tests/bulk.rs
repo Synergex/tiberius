@@ -352,3 +352,83 @@ where
 
     Ok(())
 }
+
+#[test_on_runtimes]
+async fn bulk_load_keeps_text_of_every_code_page<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for (collation, text) in [
+        ("SQL_Latin1_General_CP437_CI_AS", "Çα▒"),
+        ("SQL_Latin1_General_CP850_CI_AS", "éØ▒"),
+        ("Thai_CI_AS", "กข"),
+        ("Japanese_CI_AS", "日本"),
+        ("Chinese_PRC_CI_AS", "汉字€"),
+        ("Korean_Wansung_CI_AS", "한글"),
+        ("Chinese_Taiwan_Stroke_CI_AS", "漢字"),
+        ("Polish_CI_AS", "Łódź"),
+        ("Cyrillic_General_CI_AS", "Привет"),
+        ("Latin1_General_CI_AS", "é€"),
+        ("Greek_CI_AS", "Ωμέγα"),
+        ("Turkish_CI_AS", "ğış"),
+        ("Hebrew_CI_AS", "שלום"),
+        ("Arabic_CI_AS", "سلام"),
+        ("Lithuanian_CI_AS", "ėžuolas"),
+        ("Vietnamese_CI_AS", "ơưđ"),
+        ("Latin1_General_100_CI_AS_SC_UTF8", "日本Łé"),
+    ] {
+        let known = conn
+            .query(
+                "SELECT 1 FROM sys.fn_helpcollations() WHERE name = @P1",
+                &[&collation],
+            )
+            .await?
+            .into_row()
+            .await?;
+        if known.is_none() {
+            // UTF-8 collations are new in SQL Server 2019.
+            assert!(collation.ends_with("UTF8"), "{collation}");
+            continue;
+        }
+
+        let table = format!("##{}", random_table().await);
+        conn.simple_query(format!(
+            "CREATE TABLE {table} (
+                a varchar(30) COLLATE {collation} NULL,
+                b varchar(max) COLLATE {collation} NULL,
+                c char(30) COLLATE {collation} NULL
+            )"
+        ))
+        .await?
+        .into_results()
+        .await?;
+
+        let mut req = conn.bulk_insert(&table).await?;
+        for value in [Some(text), Some(""), None] {
+            let mut row = TokenRow::new();
+            for _ in 0..3 {
+                row.push(value.into_sql());
+            }
+            req.send(row).await?;
+        }
+        assert_eq!(3, req.finalize().await?.total(), "{collation}");
+
+        // The server converts, so this shows the characters it stored.
+        let rows = conn
+            .simple_query(format!(
+                "SELECT CAST(a AS nvarchar(30)), CAST(b AS nvarchar(30)),
+                        CAST(RTRIM(c) AS nvarchar(30))
+                 FROM {table} ORDER BY LEN(a) DESC"
+            ))
+            .await?
+            .into_first_result()
+            .await?;
+        for (row, expected) in rows.iter().zip([Some(text), Some(""), None]) {
+            for column in 0..3 {
+                assert_eq!(expected, row.get::<&str, _>(column), "{collation} {column}");
+            }
+        }
+    }
+
+    Ok(())
+}

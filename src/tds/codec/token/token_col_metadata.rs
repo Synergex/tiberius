@@ -117,6 +117,25 @@ impl<'a> Display for MetaDataColumn<'a> {
             TypeInfo::Tvp(_) => write!(f, "tvp")?,
         }
 
+        // Without a collation, the server reads bulk text in the code page of
+        // the database, whatever the column uses.
+        if let TypeInfo::VarLenSized(ctx) = &self.base.ty {
+            let name = match ctx.r#type() {
+                VarLenType::BigVarChar
+                | VarLenType::VarChar
+                | VarLenType::BigChar
+                | VarLenType::Char
+                | VarLenType::Text => ctx
+                    .collation()
+                    .and_then(|collation| collation.code_page().ok())
+                    .and_then(|code_page| code_page.collation_name()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                write!(f, " COLLATE {name}")?;
+            }
+        }
+
         Ok(())
     }
 }

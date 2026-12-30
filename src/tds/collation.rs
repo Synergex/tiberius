@@ -140,6 +140,36 @@ impl CodePage {
         }
     }
 
+    /// A collation that uses this code page, for telling the server how text
+    /// is encoded. SQL Server converts it to the collation of the column.
+    pub(crate) fn collation_name(self) -> Option<&'static str> {
+        let encoding = match self {
+            Self::Encoding(encoding) => encoding,
+            Self::Cp437 => return Some("SQL_Latin1_General_CP437_CI_AS"),
+            Self::Cp850 => return Some("SQL_Latin1_General_CP850_CI_AS"),
+        };
+        [
+            (encoding_rs::UTF_8, "Latin1_General_100_CI_AS_SC_UTF8"),
+            (encoding_rs::WINDOWS_874, "Thai_CI_AS"),
+            (encoding_rs::SHIFT_JIS, "Japanese_CI_AS"),
+            (encoding_rs::GBK, "Chinese_PRC_CI_AS"),
+            (encoding_rs::EUC_KR, "Korean_Wansung_CI_AS"),
+            (encoding_rs::BIG5, "Chinese_Taiwan_Stroke_CI_AS"),
+            (encoding_rs::WINDOWS_1250, "Polish_CI_AS"),
+            (encoding_rs::WINDOWS_1251, "Cyrillic_General_CI_AS"),
+            (encoding_rs::WINDOWS_1252, "Latin1_General_CI_AS"),
+            (encoding_rs::WINDOWS_1253, "Greek_CI_AS"),
+            (encoding_rs::WINDOWS_1254, "Turkish_CI_AS"),
+            (encoding_rs::WINDOWS_1255, "Hebrew_CI_AS"),
+            (encoding_rs::WINDOWS_1256, "Arabic_CI_AS"),
+            (encoding_rs::WINDOWS_1257, "Lithuanian_CI_AS"),
+            (encoding_rs::WINDOWS_1258, "Vietnamese_CI_AS"),
+        ]
+        .into_iter()
+        .find(|(known, _)| *known == encoding)
+        .map(|(_, name)| name)
+    }
+
     /// Encodes `text`, or returns `None` if the code page lacks a character.
     pub(crate) fn encode(self, text: &str) -> Option<Vec<u8>> {
         match self {
@@ -306,7 +336,7 @@ pub fn lcid_to_encoding(locale: u16) -> Option<&'static Encoding> {
         0x048c => Some(encoding_rs::WINDOWS_1256),
         0x0801 => Some(encoding_rs::WINDOWS_1256),
         // CP936
-        0x0804 | 0x1004 => Some(encoding_rs::GB18030),
+        0x0804 | 0x1004 => Some(encoding_rs::GBK),
         0x0807 => Some(encoding_rs::WINDOWS_1252),
         0x0809 => Some(encoding_rs::WINDOWS_1252),
         0x080a => Some(encoding_rs::WINDOWS_1252),
@@ -482,8 +512,8 @@ pub fn sortid_to_encoding(sort_id: u8) -> Option<&'static Encoding> {
         195 => Some(encoding_rs::EUC_KR),
         // CP950
         196 | 197 | 202 => Some(encoding_rs::BIG5),
-        // CP936 (GB18030 is an extension of it with more chars), should be backwards-compatible)
-        198 | 199 | 203 => Some(encoding_rs::GB18030),
+        // CP936
+        198 | 199 | 203 => Some(encoding_rs::GBK),
         201 => Some(encoding_rs::BIG5),
         204 => Some(encoding_rs::WINDOWS_874),
         205 => Some(encoding_rs::WINDOWS_874),

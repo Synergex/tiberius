@@ -31,6 +31,8 @@
   flags are now ignored.
 - Server: a request of several packets no longer hangs the connection when some
   of them arrive together.
+- Bulk insert into a `char` or `varchar` column whose code page is not the
+  database's default no longer stores the wrong characters.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)
