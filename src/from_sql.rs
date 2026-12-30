@@ -19,13 +19,13 @@ use uuid::Uuid;
 /// |`i32`|`int`|
 /// |`i64`|`bigint`|
 /// |`f32`|`float(24)`|
-/// |`f64`|`float(53)`|
+/// |`f64`|`float(53)`, or a rounded `numeric`/`decimal`/`money`/`smallmoney`|
 /// |`bool`|`bit`|
 /// |`String`/`&str`|`nvarchar`/`varchar`/`nchar`/`char`/`ntext`/`text`|
 /// |`Vec<u8>`/`&[u8]`|`binary`/`varbinary`/`image`|
 /// |[`Uuid`]|`uniqueidentifier`|
-/// |[`Numeric`]|`numeric`/`decimal`|
-/// |[`Decimal`] (with feature flag `rust_decimal`)|`numeric`/`decimal`|
+/// |[`Numeric`]|`numeric`/`decimal`/`money`/`smallmoney`|
+/// |[`Decimal`] (with feature flag `rust_decimal`)|`numeric`/`decimal`/`money`/`smallmoney`|
 /// |[`XmlData`]|`xml`|
 /// |[`UdtData`]|CLR user-defined type, including `hierarchyid`|
 /// |[`VariantData`]|`sql_variant`|
@@ -72,7 +72,7 @@ from_sql!(i16: ColumnData::I16(val) => (*val, val), ColumnData::U8(None) => (Non
 from_sql!(i32: ColumnData::I32(val) => (*val, val), ColumnData::U8(None) => (None, None));
 from_sql!(i64: ColumnData::I64(val) => (*val, val), ColumnData::U8(None) => (None, None), ColumnData::I32(None) => (None, None));
 from_sql!(f32: ColumnData::F32(val) => (*val, val));
-from_sql!(f64: ColumnData::F64(val) => (*val, val));
+from_sql!(f64: ColumnData::F64(val) => (*val, val), ColumnData::Numeric(val) => (val.map(f64::from), val.map(f64::from)));
 from_sql!(Uuid: ColumnData::Guid(val) => (*val, val));
 from_sql!(Numeric: ColumnData::Numeric(n) => (*n, n));
 

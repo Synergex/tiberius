@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- BREAKING: `money` and `smallmoney` values, including those inside
+  `sql_variant`, decode to `ColumnData::Numeric` with scale 4 instead of
+  `ColumnData::F64`, which lost the last digits of large values. Formatting
+  these values as `Numeric` keeps all four decimal places, so `12` and `12.5`
+  now print as `12.0000` and `12.5000`. `f64` still reads both money types,
+  and now also reads `numeric` and `decimal`, with rounding.
+- Bulk insert into a table with a nullable `money` or `smallmoney` column no
+  longer panics.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)

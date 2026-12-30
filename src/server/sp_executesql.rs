@@ -198,10 +198,12 @@ impl<'a> ExecuteSqlParam<'a> {
 
     /// Attempts to extract the value as an `f64`.
     ///
-    /// Returns `Some(value)` if the parameter is `F64(Some(v))`, otherwise `None`.
+    /// Returns `Some(value)` if the parameter is `F64(Some(v))` or
+    /// `Numeric(Some(v))`, otherwise `None`.
     pub fn get_f64(&self) -> Option<f64> {
         match &self.value {
             ColumnData::F64(Some(v)) => Some(*v),
+            ColumnData::Numeric(v) => v.map(f64::from),
             _ => None,
         }
     }
