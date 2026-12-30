@@ -56,6 +56,7 @@ impl SqlAuthSource for AlwaysOkAuth {
 
 struct TestAuth {
     inner: TdsAuthHandler<DefaultEnvChangeProvider>,
+    poll_attention_in_prelogin: bool,
 }
 
 impl TestAuth {
@@ -65,7 +66,10 @@ impl TestAuth {
             .with_sql_auth(Arc::new(AlwaysOkAuth::default()))
             .allow_trust()
             .build();
-        Self { inner }
+        Self {
+            inner,
+            poll_attention_in_prelogin: false,
+        }
     }
 }
 
@@ -78,7 +82,12 @@ impl AuthHandler for TestAuth {
     where
         C: TdsClient + 'a,
     {
-        self.inner.on_prelogin(client, message)
+        Box::pin(async move {
+            if self.poll_attention_in_prelogin {
+                client.poll_attention().await?;
+            }
+            self.inner.on_prelogin(client, message).await
+        })
     }
 
     fn on_login<'a, C>(
@@ -2766,4 +2775,57 @@ fn call_procedure_echoes_multi_packet_value() {
         })
         .await;
     });
+}
+
+#[test]
+fn plaintext_sent_ahead_of_the_tls_handshake_is_rejected() {
+    use futures_lite::io::AsyncWriteExt;
+
+    // PRELOGIN with the one option ENCRYPTION, set to ENCRYPT_ON.
+    let prelogin = [
+        0x12, 1, 0, 15, 0, 0, 1, 0, // packet header
+        1, 0, 6, 0, 1, 0xff, 1,
+    ];
+    let mut first_of_several = prelogin;
+    first_of_several[1] = 0;
+
+    // The acceptor always fails, so its error means the handshake began.
+    let rejected = "data before the TLS handshake";
+    for (extra, expected) in [
+        (&[][..], "TLS not supported"),
+        (&prelogin[..1], rejected),
+        (&prelogin[..], rejected),
+        (&first_of_several[..], rejected),
+    ] {
+        // Polling for an attention decodes what has arrived.
+        for poll_attention in [false, true] {
+            let error = smol::block_on(async {
+                let mut handlers = TestHandlers::new(Arc::new(SharedState::new()));
+                handlers.auth.poll_attention_in_prelogin = poll_attention;
+                handlers.auth.inner = AuthBuilder::new(DefaultEnvChangeProvider::default())
+                    .encryption(EncryptionLevel::Required)
+                    .with_sql_auth(Arc::new(AlwaysOkAuth))
+                    .build();
+
+                let listener = async_net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut client = async_net::TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                client
+                    .write_all(&[&prelogin[..], extra].concat())
+                    .await
+                    .unwrap();
+
+                let (stream, _) = listener.accept().await.unwrap();
+                let stream = tiberius::server::backend::smol_net::SmolStream::new(stream);
+                process_connection(stream, Some(tiberius::server::NoTls), &handlers)
+                    .await
+                    .unwrap_err()
+            });
+            assert!(
+                error.to_string().contains(expected),
+                "{extra:?} {poll_attention}: {error}"
+            );
+        }
+    }
 }

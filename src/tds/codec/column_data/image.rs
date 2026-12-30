@@ -1,4 +1,7 @@
-use crate::{sql_read_bytes::SqlReadBytes, ColumnData};
+use crate::{
+    sql_read_bytes::{read_bytes, SqlReadBytes},
+    ColumnData,
+};
 use futures_util::AsyncReadExt;
 
 pub(crate) async fn decode<R>(src: &mut R) -> crate::Result<ColumnData<'static>>
@@ -16,12 +19,7 @@ where
     if len == u32::MAX {
         return Ok(ColumnData::Binary(None));
     }
-    let len = len as usize;
-    let mut buf = Vec::with_capacity(len);
-
-    for _ in 0..len {
-        buf.push(src.read_u8().await?);
-    }
+    let buf = read_bytes(src, len as usize).await?;
 
     Ok(ColumnData::Binary(Some(buf.into())))
 }

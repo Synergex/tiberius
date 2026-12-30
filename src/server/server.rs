@@ -244,6 +244,14 @@ where
                 return Ok(());
             }
 
+            // Anyone on the network could have added these bytes, and they would
+            // be handled as if they had arrived over TLS.
+            if conn.has_buffered_input() {
+                return Err(Error::Protocol(
+                    "client sent data before the TLS handshake".into(),
+                ));
+            }
+
             let raw = conn
                 .stream_mut()
                 .take_raw()

@@ -21,6 +21,7 @@ mod xml;
 use super::{valid_numeric_metadata, Encode, FixedLenType, TypeInfo, VarLenContext, VarLenType};
 use crate::tds::time::{Date, DateTime2, DateTimeOffset, Time};
 use crate::{
+    sql_read_bytes::read_bytes,
     tds::{time::DateTime, time::SmallDateTime, xml::XmlData, Collation, Numeric},
     SqlReadBytes,
 };
@@ -455,21 +456,10 @@ fn encode_variant_non_unicode(
     collation: Collation,
     max_len: usize,
 ) -> crate::Result<Vec<u8>> {
-    let mut encoder = collation.encoding()?.new_encoder();
-    let len = encoder
-        .max_buffer_length_from_utf8_without_replacement(value.len())
-        .unwrap();
-    let mut bytes = Vec::with_capacity(len);
-    let (res, _) = encoder.encode_from_utf8_to_vec_without_replacement(
-        value,
-        &mut bytes,
-        true,
-    );
-    if let encoding_rs::EncoderResult::Unmappable(_) = res {
-        return Err(crate::Error::Encoding(
-            "sql_variant: unrepresentable character".into(),
-        ));
-    }
+    let bytes = collation
+        .code_page()?
+        .encode(value)
+        .ok_or_else(|| crate::Error::Encoding("sql_variant: unrepresentable character".into()))?;
     if bytes.len() > max_len {
         return Err(crate::Error::BulkInput(
             format!(
@@ -1014,8 +1004,8 @@ async fn decode_variant_payload(
                 ));
             }
             let collation = Collation::new(info, sort_id);
-            let encoder = collation.encoding()?;
-            let s = string::decode_code_page(encoder, value_bytes).into_owned();
+            let code_page = collation.code_page()?;
+            let s = string::decode_code_page(code_page, value_bytes).into_owned();
             let ty = TypeInfo::VarLenSized(VarLenContext::new(var_ty, max_len, Some(collation)));
             Ok((ty, ColumnData::String(Some(s.into()))))
         }
@@ -1313,10 +1303,7 @@ impl<'a> ColumnData<'a> {
                             .into(),
                         ));
                     }
-                    let mut buf = Vec::with_capacity(len as usize);
-                    for _ in 0..len {
-                        buf.push(src.read_u8().await?);
-                    }
+                    let buf = read_bytes(src, len as usize).await?;
                     ColumnData::Variant(Some(VariantData::new(buf)))
                 }
             }
@@ -1528,19 +1515,13 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                     || vlc.r#type() == VarLenType::BigVarChar =>
             {
                 if let Some(str) = opt {
-                    let mut encoder = vlc.collation().as_ref().unwrap().encoding()?.new_encoder();
-                    let len = encoder
-                        .max_buffer_length_from_utf8_without_replacement(str.len())
-                        .unwrap();
-                    let mut bytes = Vec::with_capacity(len);
-                    let (res, _) = encoder.encode_from_utf8_to_vec_without_replacement(
-                        str.as_ref(),
-                        &mut bytes,
-                        true,
-                    );
-                    if let encoding_rs::EncoderResult::Unmappable(_) = res {
-                        return Err(crate::Error::Encoding("unrepresentable character".into()));
-                    }
+                    let bytes = vlc
+                        .collation()
+                        .as_ref()
+                        .unwrap()
+                        .code_page()?
+                        .encode(str.as_ref())
+                        .ok_or_else(|| crate::Error::Encoding("unrepresentable character".into()))?;
 
                     if vlc.len() < 0xffff {
                         if bytes.len() > vlc.len() {
@@ -2223,22 +2204,10 @@ fn encode_text_value<'a>(
             let collation = collation.ok_or_else(|| {
                 crate::Error::BulkInput("text: missing collation".into())
             })?;
-            let mut encoder = collation.encoding()?.new_encoder();
-            let len = encoder
-                .max_buffer_length_from_utf8_without_replacement(value.len())
-                .unwrap();
-            let mut buf = Vec::with_capacity(len);
-            let (res, _) = encoder.encode_from_utf8_to_vec_without_replacement(
-                value,
-                &mut buf,
-                true,
-            );
-            if let encoding_rs::EncoderResult::Unmappable(_) = res {
-                return Err(crate::Error::Encoding(
-                    "text: unrepresentable character".into(),
-                ));
-            }
-            buf
+            collation
+                .code_page()?
+                .encode(value)
+                .ok_or_else(|| crate::Error::Encoding("text: unrepresentable character".into()))?
         }
         VarLenType::NText => {
             let mut buf = Vec::with_capacity(value.len() * 2);
@@ -2306,18 +2275,10 @@ fn encode_short_len_string<'a>(
     let collation = collation.ok_or_else(|| {
         crate::Error::BulkInput("char/varchar: missing collation".into())
     })?;
-    let mut encoder = collation.encoding()?.new_encoder();
-    let len = encoder
-        .max_buffer_length_from_utf8_without_replacement(value.len())
-        .unwrap();
-    let mut bytes = Vec::with_capacity(len);
-    let (res, _) =
-        encoder.encode_from_utf8_to_vec_without_replacement(value, &mut bytes, true);
-    if let encoding_rs::EncoderResult::Unmappable(_) = res {
-        return Err(crate::Error::Encoding(
-            "char/varchar: unrepresentable character".into(),
-        ));
-    }
+    let bytes = collation
+        .code_page()?
+        .encode(value)
+        .ok_or_else(|| crate::Error::Encoding("char/varchar: unrepresentable character".into()))?;
 
     if bytes.len() > max_len {
         return Err(crate::Error::BulkInput(
@@ -3829,5 +3790,153 @@ mod tests {
         let result: Option<TvpData<'static>> =
             TvpData::from_sql_owned(cd).unwrap();
         assert!(result.is_some());
+    }
+
+    const CP437_SORT_IDS: [u8; 6] = [30, 31, 32, 33, 34, 35];
+    const CP850_SORT_IDS: [u8; 14] = [40, 41, 42, 43, 44, 45, 49, 55, 56, 57, 58, 59, 60, 61];
+
+    fn code_page_types(sort_id: u8, len: usize) -> [TypeInfo; 3] {
+        [
+            VarLenType::BigChar,
+            VarLenType::BigVarChar,
+            VarLenType::Text,
+        ]
+        .map(|ty| {
+            TypeInfo::VarLenSized(VarLenContext::new(
+                ty,
+                len,
+                Some(Collation::new(0x409, sort_id)),
+            ))
+        })
+    }
+
+    fn encode_as(ty: &TypeInfo, value: Option<&str>) -> crate::Result<BytesMut> {
+        let mut buf = BytesMut::new();
+        ColumnData::String(value.map(|v| v.to_owned().into()))
+            .encode(&mut BytesMutWithTypeInfo::new(&mut buf).with_type_info(ty))?;
+        Ok(buf)
+    }
+
+    #[tokio::test]
+    async fn cp437_and_cp850_round_trip_every_byte() {
+        let every_byte: Vec<u8> = (0..=255).collect();
+        let samples = [
+            (&CP437_SORT_IDS[..], "\u{c7}\u{b5}\u{3b1}\u{2592}\u{a0}", b"\x80\xe6\xe0\xb1\xff"),
+            (&CP850_SORT_IDS[..], "\u{c7}\u{b5}\u{d3}\u{f8}\u{a0}", b"\x80\xe6\xe0\x9b\xff"),
+        ];
+        for (sort_ids, text, bytes) in samples {
+            for ty in sort_ids.iter().flat_map(|&id| code_page_types(id, 256)) {
+                assert!(encode_as(&ty, Some(text)).unwrap().ends_with(bytes), "{ty:?}");
+
+                // SQL Server sends the same layout that a bulk load writes.
+                let mut wire = encode_as(&ty, Some(&"a".repeat(256))).unwrap();
+                let start = wire.len() - 256;
+                wire[start..].copy_from_slice(&every_byte);
+                let mut src = wire.clone().into_sql_read_bytes();
+                let ColumnData::String(Some(decoded)) =
+                    ColumnData::decode(&mut src, &ty).await.unwrap()
+                else {
+                    panic!("{ty:?} did not decode to a string");
+                };
+                assert_eq!(decoded.chars().count(), 256);
+                assert!(!decoded.contains('\u{fffd}'));
+                assert_eq!(encode_as(&ty, Some(&decoded)).unwrap(), wire, "{ty:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cp437_and_cp850_keep_null_and_empty_values() {
+        for ty in [30, 49].iter().flat_map(|&id| code_page_types(id, 10)) {
+            for value in [None, Some(""), Some("plain")] {
+                let mut src = encode_as(&ty, value).unwrap().into_sql_read_bytes();
+                assert_eq!(
+                    ColumnData::decode(&mut src, &ty).await.unwrap(),
+                    ColumnData::String(value.map(Cow::from)),
+                    "{ty:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cp437_and_cp850_reject_text_they_cannot_hold() {
+        for ty in [30, 49].iter().flat_map(|&id| code_page_types(id, 1)) {
+            assert!(matches!(
+                encode_as(&ty, Some("\u{20ac}")),
+                Err(crate::Error::Encoding(_))
+            ));
+        }
+        // The column limit counts code page bytes, not UTF-8 bytes.
+        let [char_ty, varchar_ty, _] = code_page_types(49, 1);
+        for ty in [char_ty, varchar_ty] {
+            assert_eq!(encode_as(&ty, Some("\u{e9}")).unwrap()[..], [1, 0, 0x82]);
+            assert!(matches!(
+                encode_as(&ty, Some("\u{e9}\u{e9}")),
+                Err(crate::Error::BulkInput(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cp437_and_cp850_work_inside_sql_variant() {
+        for sort_id in [30, 49] {
+            let [_, ty, _] = code_page_types(sort_id, 10);
+            let value = ColumnData::String(Some("Caf\u{e9}".into()));
+            let variant = VariantData::from_typed(ty.clone(), value.clone()).unwrap();
+            assert!(variant.payload().ends_with(b"Caf\x82"));
+            assert_eq!(variant.decode_typed().await.unwrap(), (ty, value));
+        }
+    }
+
+    #[tokio::test]
+    async fn values_shorter_than_their_length_are_errors() {
+        let collation = Some(Collation::new(0x409, 52));
+        let var_len = |ty, collation| {
+            TypeInfo::VarLenSized(VarLenContext::new(ty, i32::MAX as usize, collation))
+        };
+
+        // A text pointer and timestamp, then a length and three bytes of data.
+        let mut lob = vec![16];
+        lob.extend([0; 24]);
+        lob.extend((u32::MAX - 1).to_le_bytes());
+        lob.extend(*b"abc");
+        // One chunk of a MAX value.
+        let mut plp = (u64::MAX - 1).to_le_bytes().to_vec();
+        plp.extend(u32::MAX.to_le_bytes());
+        plp.extend(*b"abc");
+        let mut variant = (u32::MAX - 1).to_le_bytes().to_vec();
+        variant.extend(*b"abc");
+
+        for (ty, wire) in [
+            (var_len(VarLenType::Text, collation), &lob),
+            (var_len(VarLenType::NText, collation), &lob),
+            (var_len(VarLenType::Image, None), &lob),
+            (var_len(VarLenType::BigVarBin, None), &plp),
+            (var_len(VarLenType::BigVarChar, collation), &plp),
+            (
+                TypeInfo::SsVariant(SsVariantInfo { max_len: u32::MAX }),
+                &variant,
+            ),
+        ] {
+            let mut src = BytesMut::from(&wire[..]).into_sql_read_bytes();
+            assert!(ColumnData::decode(&mut src, &ty).await.is_err(), "{ty:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn datetime_lengths_too_short_for_the_date_are_errors() {
+        for (ty, valid_len) in [
+            (VarLenType::Datetime2, 8),
+            (VarLenType::DatetimeOffsetn, 10),
+        ] {
+            let ty = TypeInfo::VarLenSized(VarLenContext::new(ty, 7, None));
+            for len in 1..=u8::MAX {
+                let mut wire = BytesMut::from(&[len][..]);
+                wire.extend_from_slice(&[0; 255]);
+                let result = ColumnData::decode(&mut wire.into_sql_read_bytes(), &ty).await;
+                assert_eq!(result.is_ok(), len == valid_len, "{ty:?} length {len}");
+            }
+        }
     }
 }

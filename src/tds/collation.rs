@@ -6,7 +6,8 @@
 //! [1] https://github.com/Microsoft/mssql-jdbc/blob/eb14f63077c47ef1fc1c690deb8cfab602baeb85/src/main/java/com/microsoft/sqlserver/jdbc/SQLCollation.java
 //! [2] https://github.com/lifthrasiir/rust-encoding/blob/496823171f15d9b9446b2ec3fb7765f22346256b/src/label.rs#L282
 
-use encoding_rs::Encoding;
+use encoding_rs::{EncoderResult, Encoding};
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::error::Error;
@@ -37,7 +38,10 @@ impl Collation {
         self.info
     }
 
-    /// return an encoding for a given collation
+    /// Returns the `encoding_rs` encoding for a given collation.
+    ///
+    /// `encoding_rs` has no CP437 or CP850, so this fails for the collations
+    /// that use them, although their column values can be read and written.
     pub fn encoding(&self) -> crate::Result<&'static Encoding> {
         const UTF8_FLAG: u32 = 1 << 26;
         if self.info & UTF8_FLAG != 0 {
@@ -61,15 +65,148 @@ impl Collation {
             )
         })
     }
+
+    /// The code page of the collation's `char`, `varchar` and `text` values.
+    pub(crate) fn code_page(&self) -> crate::Result<CodePage> {
+        match self.sort_id {
+            30..=35 => Ok(CodePage::Cp437),
+            40..=45 | 49 | 55..=61 => Ok(CodePage::Cp850),
+            _ => self.encoding().map(CodePage::Encoding),
+        }
+    }
 }
 
 impl fmt::Display for Collation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.encoding() {
-            Ok(encoding) => write!(f, "{}", encoding.name()),
+        match self.code_page() {
+            Ok(code_page) => write!(f, "{}", code_page.name()),
             _ => write!(f, "None"),
         }
     }
+}
+
+/// The characters of bytes 0x80 to 0xFF in CP437, from
+/// <https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP437.TXT>.
+#[rustfmt::skip]
+const CP437_HIGH: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+    '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+    '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+    '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+    'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+    '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
+];
+
+/// The characters of bytes 0x80 to 0xFF in CP850, from
+/// <https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP850.TXT>.
+#[rustfmt::skip]
+const CP850_HIGH: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', 'ø', '£', 'Ø', '×', 'ƒ',
+    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '®', '¬', '½', '¼', '¡', '«', '»',
+    '░', '▒', '▓', '│', '┤', 'Á', 'Â', 'À', '©', '╣', '║', '╗', '╝', '¢', '¥', '┐',
+    '└', '┴', '┬', '├', '─', '┼', 'ã', 'Ã', '╚', '╔', '╩', '╦', '╠', '═', '╬', '¤',
+    'ð', 'Ð', 'Ê', 'Ë', 'È', 'ı', 'Í', 'Î', 'Ï', '┘', '┌', '█', '▄', '¦', 'Ì', '▀',
+    'Ó', 'ß', 'Ô', 'Ò', 'õ', 'Õ', 'µ', 'þ', 'Þ', 'Ú', 'Û', 'Ù', 'ý', 'Ý', '¯', '´',
+    '\u{ad}', '±', '‗', '¾', '¶', '§', '÷', '¸', '°', '¨', '·', '¹', '³', '²', '■', '\u{a0}',
+];
+
+/// Converts text between UTF-8 and a collation's code page.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CodePage {
+    Encoding(&'static Encoding),
+    Cp437,
+    Cp850,
+}
+
+impl CodePage {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Encoding(encoding) => encoding.name(),
+            Self::Cp437 => "CP437",
+            Self::Cp850 => "CP850",
+        }
+    }
+
+    /// Decodes `bytes`, and tells whether any had no mapping and became
+    /// U+FFFD. A borrowed result is `bytes` itself, already valid UTF-8.
+    pub(crate) fn decode(self, bytes: &[u8]) -> (Cow<'_, str>, bool) {
+        match self {
+            Self::Encoding(encoding) => encoding.decode_without_bom_handling(bytes),
+            Self::Cp437 => (decode_single_byte(bytes, &CP437_HIGH), false),
+            Self::Cp850 => (decode_single_byte(bytes, &CP850_HIGH), false),
+        }
+    }
+
+    /// A collation that uses this code page, for telling the server how text
+    /// is encoded. SQL Server converts it to the collation of the column.
+    pub(crate) fn collation_name(self) -> Option<&'static str> {
+        let encoding = match self {
+            Self::Encoding(encoding) => encoding,
+            Self::Cp437 => return Some("SQL_Latin1_General_CP437_CI_AS"),
+            Self::Cp850 => return Some("SQL_Latin1_General_CP850_CI_AS"),
+        };
+        [
+            (encoding_rs::UTF_8, "Latin1_General_100_CI_AS_SC_UTF8"),
+            (encoding_rs::WINDOWS_874, "Thai_CI_AS"),
+            (encoding_rs::SHIFT_JIS, "Japanese_CI_AS"),
+            (encoding_rs::GBK, "Chinese_PRC_CI_AS"),
+            (encoding_rs::EUC_KR, "Korean_Wansung_CI_AS"),
+            (encoding_rs::BIG5, "Chinese_Taiwan_Stroke_CI_AS"),
+            (encoding_rs::WINDOWS_1250, "Polish_CI_AS"),
+            (encoding_rs::WINDOWS_1251, "Cyrillic_General_CI_AS"),
+            (encoding_rs::WINDOWS_1252, "Latin1_General_CI_AS"),
+            (encoding_rs::WINDOWS_1253, "Greek_CI_AS"),
+            (encoding_rs::WINDOWS_1254, "Turkish_CI_AS"),
+            (encoding_rs::WINDOWS_1255, "Hebrew_CI_AS"),
+            (encoding_rs::WINDOWS_1256, "Arabic_CI_AS"),
+            (encoding_rs::WINDOWS_1257, "Lithuanian_CI_AS"),
+            (encoding_rs::WINDOWS_1258, "Vietnamese_CI_AS"),
+        ]
+        .into_iter()
+        .find(|(known, _)| *known == encoding)
+        .map(|(_, name)| name)
+    }
+
+    /// Encodes `text`, or returns `None` if the code page lacks a character.
+    pub(crate) fn encode(self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Encoding(encoding) => {
+                let mut encoder = encoding.new_encoder();
+                let len = encoder.max_buffer_length_from_utf8_without_replacement(text.len())?;
+                let mut bytes = Vec::with_capacity(len);
+                let (res, _) =
+                    encoder.encode_from_utf8_to_vec_without_replacement(text, &mut bytes, true);
+                matches!(res, EncoderResult::InputEmpty).then_some(bytes)
+            }
+            Self::Cp437 => encode_single_byte(text, &CP437_HIGH),
+            Self::Cp850 => encode_single_byte(text, &CP850_HIGH),
+        }
+    }
+}
+
+fn decode_single_byte<'a>(bytes: &'a [u8], high: &[char; 128]) -> Cow<'a, str> {
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes);
+    }
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0..=0x7f => char::from(byte),
+            _ => high[usize::from(byte - 0x80)],
+        })
+        .collect()
+}
+
+fn encode_single_byte(text: &str, high: &[char; 128]) -> Option<Vec<u8>> {
+    text.chars()
+        .map(|chr| match chr {
+            '\0'..='\x7f' => Some(chr as u8),
+            _ => high.iter().position(|&c| c == chr).map(|i| 0x80 + i as u8),
+        })
+        .collect()
 }
 
 /// https://github.com/Microsoft/mssql-jdbc/blob/eb14f63077c47ef1fc1c690deb8cfab602baeb85/src/main/java/com/microsoft/sqlserver/jdbc/SQLCollation.java#L102-L310
@@ -199,7 +336,7 @@ pub fn lcid_to_encoding(locale: u16) -> Option<&'static Encoding> {
         0x048c => Some(encoding_rs::WINDOWS_1256),
         0x0801 => Some(encoding_rs::WINDOWS_1256),
         // CP936
-        0x0804 | 0x1004 => Some(encoding_rs::GB18030),
+        0x0804 | 0x1004 => Some(encoding_rs::GBK),
         0x0807 => Some(encoding_rs::WINDOWS_1252),
         0x0809 => Some(encoding_rs::WINDOWS_1252),
         0x080a => Some(encoding_rs::WINDOWS_1252),
@@ -304,14 +441,13 @@ pub fn lcid_to_encoding(locale: u16) -> Option<&'static Encoding> {
 /// 2. see above/as above
 pub fn sortid_to_encoding(sort_id: u8) -> Option<&'static Encoding> {
     match sort_id {
-        // 30 | 31 | 32 | 33 | 34 | 35 => Some(encoding_rs::WINDOWS_437),
-        // 40 | 41 | 42 | 43 | 44 | 45 | 49 => Some(encoding_rs::WINDOWS_850),
+        // 30..=35 are CP437; 40..=45, 49 and 55..=61 are CP850. encoding_rs has
+        // neither, so `Collation::code_page` handles them.
         50 => Some(encoding_rs::WINDOWS_1252),
         51 => Some(encoding_rs::WINDOWS_1252),
         52 => Some(encoding_rs::WINDOWS_1252),
         53 => Some(encoding_rs::WINDOWS_1252),
         54 => Some(encoding_rs::WINDOWS_1252),
-        // 55 | 56 | 57 | 58 | 59 | 60 | 61 => Some(encoding_rs::WINDOWS_850),
         71 => Some(encoding_rs::WINDOWS_1252),
         72 => Some(encoding_rs::WINDOWS_1252),
         73 => Some(encoding_rs::WINDOWS_1252),
@@ -376,8 +512,8 @@ pub fn sortid_to_encoding(sort_id: u8) -> Option<&'static Encoding> {
         195 => Some(encoding_rs::EUC_KR),
         // CP950
         196 | 197 | 202 => Some(encoding_rs::BIG5),
-        // CP936 (GB18030 is an extension of it with more chars), should be backwards-compatible)
-        198 | 199 | 203 => Some(encoding_rs::GB18030),
+        // CP936
+        198 | 199 | 203 => Some(encoding_rs::GBK),
         201 => Some(encoding_rs::BIG5),
         204 => Some(encoding_rs::WINDOWS_874),
         205 => Some(encoding_rs::WINDOWS_874),

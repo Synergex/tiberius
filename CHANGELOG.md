@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- BREAKING: `ColumnFlag` values now match the protocol. Identity columns were
+  reported as `UpdateableUnknown`, computed columns as `Identity`, and ordinary
+  table columns as `Updateable`; SQL Server reports ordinary columns as
+  `UpdateableUnknown`. Code that tests for `ColumnFlag::Updateable` to find
+  writable columns must use the new `Column::is_updateable` instead.
+- A result set whose column flags include read/write (`0x0004`), a fixed-length
+  CLR type (`0x0100`) or a reserved bit is no longer rejected.
 - BREAKING: `money` and `smallmoney` values, including those inside
   `sql_variant`, decode to `ColumnData::Numeric` with scale 4 instead of
   `ColumnData::F64`, which lost the last digits of large values. Formatting
@@ -10,6 +17,24 @@
   and now also reads `numeric` and `decimal`, with rounding.
 - Bulk insert into a table with a nullable `money` or `smallmoney` column no
   longer panics.
+- `char`, `varchar` and `text` values with a CP437 or CP850 collation, such as
+  `SQL_Latin1_General_CP850_CI_AS`, can be read and written. Reading one used to
+  fail and leave the connection unusable. `Collation::encoding` still fails for
+  these collations, because `encoding_rs` does not have the code pages.
+- A corrupt length from the server no longer panics or reserves gigabytes of
+  memory, which could end the process. This covers MAX, `text`, `ntext`,
+  `image`, `sql_variant`, `datetime2` and `datetimeoffset` values, and the
+  ORDER, FEDAUTHINFO, FEATUREEXTACK and SESSIONSTATE tokens. Memory is now taken
+  as the data arrives, and a length that cannot be valid is an error.
+- Server: a malformed LOGIN7 message is an error. Before logging in, a client
+  could make the server panic, or reserve up to 4 GB of memory. Reserved login
+  flags are now ignored.
+- Server: a request of several packets no longer hangs the connection when some
+  of them arrive together.
+- Bulk insert into a `char` or `varchar` column whose code page is not the
+  database's default no longer stores the wrong characters.
+- Server: data sent ahead of the TLS handshake is an error. It used to be handled
+  as if it had arrived encrypted, so anyone on the network could add a login.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)

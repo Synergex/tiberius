@@ -3563,6 +3563,60 @@ where
 // -- TVP integration tests --
 
 #[test_on_runtimes]
+async fn column_flags_describe_table_columns<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let table = format!("##{}", random_table().await);
+
+    conn.simple_query(format!(
+        "CREATE TABLE {table} (
+            id INT IDENTITY,
+            plain INT NOT NULL,
+            optional INT NULL,
+            computed AS (plain + 1),
+            version ROWVERSION,
+            sparse INT SPARSE NULL,
+            sparse_set XML COLUMN_SET FOR ALL_SPARSE_COLUMNS
+        )"
+    ))
+    .await?
+    .into_results()
+    .await?;
+
+    let mut stream = conn
+        .simple_query(format!(
+            "SELECT id, plain, optional, computed, version, sparse_set FROM {table}"
+        ))
+        .await?;
+    let columns = stream.columns().await?.unwrap();
+
+    let having = |flag: ColumnFlag| -> Vec<&str> {
+        columns
+            .iter()
+            .filter(|column| column.flags().contains(flag))
+            .map(|column| column.name())
+            .collect()
+    };
+    assert_eq!(vec!["id"], having(ColumnFlag::Identity));
+    assert_eq!(vec!["computed"], having(ColumnFlag::Computed));
+    assert_eq!(vec!["sparse_set"], having(ColumnFlag::SparseColumnSet));
+    assert_eq!(
+        vec!["optional", "computed", "sparse_set"],
+        having(ColumnFlag::Nullable)
+    );
+
+    let updateable: Vec<_> = columns
+        .iter()
+        .filter(|column| column.is_updateable())
+        .map(|column| column.name())
+        .collect();
+    assert_eq!(vec!["plain", "optional", "sparse_set"], updateable);
+
+    Ok(())
+}
+
+#[test_on_runtimes]
 async fn tvp_as_stored_proc_param<S>(mut conn: tiberius::Client<S>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -3722,6 +3776,48 @@ where
         .await?
         .into_results()
         .await?;
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn oem_code_page_collations_match_the_server<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let collations = conn
+        .simple_query(
+            "SELECT CAST(name AS nvarchar(128)) FROM sys.fn_helpcollations() \
+             WHERE COLLATIONPROPERTY(name, 'CodePage') IN (437, 850)",
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    assert_eq!(20, collations.len());
+
+    let every_byte: String = (0..=255).map(|byte| format!("{byte:02X}")).collect();
+
+    for collation in &collations {
+        let collation: &str = collation.get(0).unwrap();
+        let row = conn
+            .simple_query(format!(
+                "DECLARE @t TABLE (v varchar(256) COLLATE {collation}, t text COLLATE {collation}); \
+                 INSERT INTO @t (v) VALUES (0x{every_byte}); \
+                 UPDATE @t SET t = v; \
+                 SELECT v, t, CAST(v AS nvarchar(256)), CAST(v AS varbinary(256)) FROM @t"
+            ))
+            .await?
+            .into_row()
+            .await?
+            .unwrap();
+
+        let stored: &[u8] = row.get(3).unwrap();
+        assert!(stored.iter().copied().eq(0..=255), "{collation}");
+
+        let expected: &str = row.get(2).unwrap();
+        assert_eq!(Some(expected), row.get(0), "{collation}");
+        assert_eq!(Some(expected), row.get(1), "{collation}");
+    }
 
     Ok(())
 }

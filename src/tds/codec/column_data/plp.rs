@@ -1,4 +1,4 @@
-use crate::sql_read_bytes::SqlReadBytes;
+use crate::sql_read_bytes::{append_bytes, SqlReadBytes, MAX_PREALLOCATION};
 use futures_util::io::AsyncReadExt;
 
 // Decode a partially length-prefixed type.
@@ -41,23 +41,15 @@ where
         // Unknown size
         0xfffffffffffffffe => Vec::new(),
         // Known size
-        _ => Vec::with_capacity(len as usize),
+        _ => Vec::with_capacity(len.min(MAX_PREALLOCATION as u64) as usize),
     };
 
     loop {
-        let mut chunk_data_left = src.read_u32_le().await? as usize;
-        if chunk_data_left == 0 {
+        let chunk_len = src.read_u32_le().await? as usize;
+        if chunk_len == 0 {
             break;
         }
-        while chunk_data_left > 0 {
-            // Limit each read so the connection need not accumulate a whole
-            // MAX value's chunk before the decoder can make progress.
-            let read_len = chunk_data_left.min(8192);
-            let start = data.len();
-            data.resize(start + read_len, 0);
-            src.read_exact(&mut data[start..]).await?;
-            chunk_data_left -= read_len;
-        }
+        append_bytes(src, &mut data, chunk_len).await?;
     }
 
     Ok(Some(data))
@@ -66,7 +58,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tds::Context;
+    use crate::{sql_read_bytes::test_utils::IntoSqlReadBytes, tds::Context};
+    use bytes::BytesMut;
     use futures_util::io::{AsyncRead, Cursor};
     use std::{io, pin::Pin, task};
 
@@ -190,5 +183,18 @@ mod tests {
         wire.extend([1, 2, 3]);
         let mut reader = FragmentedReader::new(wire);
         assert!(decode(&mut reader, 0xffff).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_total_length_does_not_reserve_memory() {
+        for claimed in [5u64 << 40, 0xffff_ffff_ffff_fffd] {
+            let mut wire = claimed.to_le_bytes().to_vec();
+            wire.extend(3u32.to_le_bytes());
+            wire.extend(*b"abc");
+            wire.extend(0u32.to_le_bytes());
+            let mut src = BytesMut::from(&wire[..]).into_sql_read_bytes();
+            let data = decode_unknown_size(&mut src).await.unwrap().unwrap();
+            assert_eq!(data, b"abc");
+        }
     }
 }

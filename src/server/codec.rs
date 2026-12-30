@@ -57,12 +57,29 @@ impl TdsCodec {
         }
     }
 
-    /// Decode a frontend message from the buffer.
+    /// True if only some packets of a message have been decoded.
+    pub(crate) fn has_partial_message(&self) -> bool {
+        self.pending_type.is_some()
+    }
+
+    /// Decode a frontend message from the buffer. `None` means that finishing
+    /// one takes more bytes than `buf` holds.
     pub fn decode(
         &mut self,
         buf: &mut BytesMut,
         _state: TdsConnectionState,
     ) -> Result<Option<TdsFrontendMessage>> {
+        loop {
+            let buffered = buf.len();
+            let message = self.decode_packet(buf)?;
+            if message.is_some() || buf.len() == buffered {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// Takes one packet from the buffer, and returns the message it completes.
+    fn decode_packet(&mut self, buf: &mut BytesMut) -> Result<Option<TdsFrontendMessage>> {
         let Some(packet) = self.packet_codec.decode(buf)? else {
             return Ok(None);
         };
@@ -669,6 +686,36 @@ mod tests {
             .await
             .expect_err("scale 39 must fail");
         assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_message_whose_packets_arrive_together_decodes_at_once() {
+        let mut payload = BytesMut::new();
+        BatchRequest::new("SELECT 1", [0; 8])
+            .encode(&mut payload)
+            .expect("batch encode");
+        let rest = payload.split_off(10);
+
+        let mut buf = encode_packet(
+            PacketType::SQLBatch,
+            PacketStatus::NormalMessage,
+            1,
+            payload,
+        );
+        buf.extend_from_slice(&encode_packet(
+            PacketType::SQLBatch,
+            PacketStatus::EndOfMessage,
+            2,
+            rest,
+        ));
+
+        let msg = TdsCodec::new()
+            .decode(&mut buf, TdsConnectionState::ReadyForQuery)
+            .expect("decode");
+        match msg {
+            Some(TdsFrontendMessage::SqlBatch(batch)) => assert_eq!(batch.batch, "SELECT 1"),
+            other => panic!("expected the whole batch: {other:?}"),
+        }
     }
 
     #[test]

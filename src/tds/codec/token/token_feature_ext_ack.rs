@@ -1,4 +1,7 @@
-use crate::{tds::codec::Encode, SqlReadBytes, TokenType, FEA_EXT_FEDAUTH, FEA_EXT_TERMINATOR};
+use crate::{
+    sql_read_bytes::read_bytes, tds::codec::Encode, SqlReadBytes, TokenType, FEA_EXT_FEDAUTH,
+    FEA_EXT_TERMINATOR,
+};
 use bytes::{BufMut, BytesMut};
 use futures_util::AsyncReadExt;
 
@@ -41,8 +44,7 @@ impl TokenFeatureExtAck {
                 } else if data_len == 0 {
                     None
                 } else {
-                    let mut raw = vec![0u8; data_len as usize];
-                    src.read_exact(&mut raw).await?;
+                    let raw = read_bytes(src, data_len as usize).await?;
                     features.push(FeatureAck::Unknown {
                         feature_id,
                         data: raw,
@@ -53,8 +55,7 @@ impl TokenFeatureExtAck {
                 features.push(FeatureAck::FedAuth(FedAuthAck::SecurityToken { nonce }));
             } else {
                 let data_len = src.read_u32_le().await?;
-                let mut raw = vec![0u8; data_len as usize];
-                src.read_exact(&mut raw).await?;
+                let raw = read_bytes(src, data_len as usize).await?;
                 features.push(FeatureAck::Unknown {
                     feature_id,
                     data: raw,

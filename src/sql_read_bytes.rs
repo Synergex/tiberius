@@ -1,6 +1,6 @@
 use crate::tds::Context;
 use bytes::Buf;
-use futures_util::io::AsyncRead;
+use futures_util::io::{AsyncRead, AsyncReadExt};
 use pin_project_lite::pin_project;
 use std::io::ErrorKind::UnexpectedEof;
 use std::{future::Future, io, mem::size_of, pin::Pin, task};
@@ -303,6 +303,42 @@ pub(crate) trait SqlReadBytes: AsyncRead + Unpin {
     {
         ReadUSVarchar::new(self)
     }
+}
+
+/// The most memory to reserve on the word of a length field alone.
+pub(crate) const MAX_PREALLOCATION: usize = 1 << 20;
+
+/// Reads the `len` bytes that a length field announced. A corrupt length can
+/// claim gigabytes, and a failed allocation ends the process, so memory beyond
+/// [`MAX_PREALLOCATION`] is only taken as the data arrives.
+pub(crate) async fn read_bytes<R>(src: &mut R, len: usize) -> crate::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut data = Vec::with_capacity(len.min(MAX_PREALLOCATION));
+    append_bytes(src, &mut data, len).await?;
+    Ok(data)
+}
+
+/// Like [`read_bytes`], but adds the bytes to `data`.
+pub(crate) async fn append_bytes<R>(
+    src: &mut R,
+    data: &mut Vec<u8>,
+    mut len: usize,
+) -> crate::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    while len > 0 {
+        // Limit each read so the connection need not accumulate a whole MAX
+        // value's chunk before the decoder can make progress.
+        let read_len = len.min(8192);
+        let start = data.len();
+        data.resize(start + read_len, 0);
+        src.read_exact(&mut data[start..]).await?;
+        len -= read_len;
+    }
+    Ok(())
 }
 
 varchar_reader!(ReadBVarchar, ReadU8);
