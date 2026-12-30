@@ -42,7 +42,7 @@ use crate::{
         codec::{self, IteratorJoin},
         stream::{QueryStream, TokenStream},
     },
-    BulkLoadRequest, ColumnFlag, SqlReadBytes, ToSql,
+    BaseMetaDataColumn, BulkLoadRequest, SqlReadBytes, ToSql,
 };
 use codec::{
     BatchRequest, ColumnData, PacketHeader, RpcParam, RpcProcId, RpcProcIdValue, TokenRpcRequest,
@@ -504,7 +504,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                 crate::Error::Protocol("expecting column metadata from query but not found".into())
             })?
             .into_iter()
-            .filter(|column| column.base.flags.contains(ColumnFlag::Updateable))
+            .filter(|column| BaseMetaDataColumn::is_updateable(column.base.flags))
             .collect();
 
         self.connection.flush_stream().await?;

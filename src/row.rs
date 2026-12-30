@@ -2,8 +2,8 @@ use crate::{
     error::Error,
     tds::{
         codec::{
-            ColumnData, ColumnFlag, FixedLenType, MetaDataColumn, SsVariantInfo, TokenRow,
-            TypeInfo, UdtInfo, VarLenType,
+            BaseMetaDataColumn, ColumnData, ColumnFlag, FixedLenType, MetaDataColumn,
+            SsVariantInfo, TokenRow, TypeInfo, UdtInfo, VarLenType,
         },
         xml::XmlSchema,
     },
@@ -81,6 +81,15 @@ impl Column {
     /// Whether the server reported that this column's nullability is unknown.
     pub fn is_nullable_unknown(&self) -> bool {
         self.flags.contains(ColumnFlag::NullableUnknown)
+    }
+
+    /// Whether the column can be written. False only if the server reported it
+    /// as read-only, as it does for identity, computed and `rowversion` columns.
+    ///
+    /// Columns constructed manually with [`Column::new`] have no flags, so this
+    /// returns `false` for them.
+    pub fn is_updateable(&self) -> bool {
+        BaseMetaDataColumn::is_updateable(self.flags)
     }
 
     /// The fixed-length TDS type, if this column has one.

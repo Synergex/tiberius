@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- BREAKING: `ColumnFlag` values now match the protocol. Identity columns were
+  reported as `UpdateableUnknown`, computed columns as `Identity`, and ordinary
+  table columns as `Updateable`; SQL Server reports ordinary columns as
+  `UpdateableUnknown`. Code that tests for `ColumnFlag::Updateable` to find
+  writable columns must use the new `Column::is_updateable` instead.
+- A result set whose column flags include read/write (`0x0004`), a fixed-length
+  CLR type (`0x0100`) or a reserved bit is no longer rejected.
 - BREAKING: `money` and `smallmoney` values, including those inside
   `sql_variant`, decode to `ColumnData::Numeric` with scale 4 instead of
   `ColumnData::F64`, which lost the last digits of large values. Formatting

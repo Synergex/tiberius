@@ -130,6 +130,12 @@ pub struct BaseMetaDataColumn {
 }
 
 impl BaseMetaDataColumn {
+    /// Whether a column can be written: true unless the server reported it as
+    /// read-only, as it does for identity, computed and `rowversion` columns.
+    pub(crate) fn is_updateable(flags: BitFlags<ColumnFlag>) -> bool {
+        flags.intersects(ColumnFlag::Updateable | ColumnFlag::UpdateableUnknown)
+    }
+
     pub(crate) fn null_value(&self) -> ColumnData<'static> {
         match &self.ty {
             TypeInfo::FixedLen(ty) => match ty {
@@ -301,23 +307,25 @@ pub enum ColumnFlag {
     /// Set for string columns with binary collation and always for the XML data
     /// type.
     CaseSensitive = 1 << 1,
-    /// If column is writeable.
-    Updateable = 1 << 3,
-    /// Column modification status unknown.
-    UpdateableUnknown = 1 << 4,
+    /// The column is read/write. SQL Server reports an ordinary table column as
+    /// [`UpdateableUnknown`](Self::UpdateableUnknown) instead. A column with
+    /// neither flag is read-only.
+    Updateable = 1 << 2,
+    /// It is unknown whether the column is updateable.
+    UpdateableUnknown = 1 << 3,
     /// Column is an identity.
-    Identity = 1 << 5,
-    /// Coulumn is computed.
-    Computed = 1 << 7,
+    Identity = 1 << 4,
+    /// Column is computed.
+    Computed = 1 << 5,
     /// Column is a fixed-length common language runtime user-defined type (CLR
     /// UDT).
-    FixedLenClrType = 1 << 10,
+    FixedLenClrType = 1 << 8,
     /// Column is the special XML column for the sparse column set.
-    SparseColumnSet = 1 << 11,
+    SparseColumnSet = 1 << 10,
     /// Column is encrypted transparently and has to be decrypted to view the
     /// plaintext value. This flag is valid when the column encryption feature
     /// is negotiated between client and server and is turned on.
-    Encrypted = 1 << 12,
+    Encrypted = 1 << 11,
     /// Column is part of a hidden primary key created to support a T-SQL SELECT
     /// statement containing FOR BROWSE.
     Hidden = 1 << 13,
@@ -367,8 +375,8 @@ impl BaseMetaDataColumn {
 
         let user_type = src.read_u32_le().await?;
 
-        let flags = BitFlags::from_bits(src.read_u16_le().await?)
-            .map_err(|_| Error::Protocol("column metadata: invalid flags".into()))?;
+        // The rest are reserved, including two bits set aside for ODBC.
+        let flags = BitFlags::from_bits_truncate(src.read_u16_le().await?);
 
         let ty = TypeInfo::decode(src).await?;
         let mut table_name = None;
@@ -394,5 +402,74 @@ impl BaseMetaDataColumn {
             ty,
             table_name,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
+
+    async fn decode_flags(bits: u16) -> BitFlags<ColumnFlag> {
+        let mut wire = BytesMut::new();
+        wire.put_u32_le(0);
+        wire.put_u16_le(bits);
+        wire.put_u8(FixedLenType::Int4 as u8);
+        BaseMetaDataColumn::decode(&mut wire.into_sql_read_bytes())
+            .await
+            .unwrap()
+            .flags
+    }
+
+    // MS-TDS 2.2.7.4
+    #[tokio::test]
+    async fn flags_decode_from_their_wire_positions() {
+        for (bits, flag) in [
+            (0x0001, ColumnFlag::Nullable),
+            (0x0002, ColumnFlag::CaseSensitive),
+            (0x0004, ColumnFlag::Updateable),
+            (0x0008, ColumnFlag::UpdateableUnknown),
+            (0x0010, ColumnFlag::Identity),
+            (0x0020, ColumnFlag::Computed),
+            (0x0100, ColumnFlag::FixedLenClrType),
+            (0x0400, ColumnFlag::SparseColumnSet),
+            (0x0800, ColumnFlag::Encrypted),
+            (0x2000, ColumnFlag::Hidden),
+            (0x4000, ColumnFlag::Key),
+            (0x8000, ColumnFlag::NullableUnknown),
+        ] {
+            assert_eq!(
+                decode_flags(bits).await,
+                BitFlags::from(flag),
+                "{bits:#06x}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_flag_bits_are_ignored() {
+        assert_eq!(
+            decode_flags(0x12c0 | 0x0009).await,
+            ColumnFlag::Nullable | ColumnFlag::UpdateableUnknown
+        );
+    }
+
+    #[tokio::test]
+    async fn only_columns_reported_read_only_are_not_updateable() {
+        for (bits, updateable) in [
+            (0x0000, false),
+            (0x0010, false),
+            (0x0021, false),
+            (0x0004, true),
+            (0x0008, true),
+            (0x0009, true),
+        ] {
+            let flags = decode_flags(bits).await;
+            assert_eq!(
+                BaseMetaDataColumn::is_updateable(flags),
+                updateable,
+                "{bits:#06x}"
+            );
+        }
     }
 }

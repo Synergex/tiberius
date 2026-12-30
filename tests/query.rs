@@ -3563,6 +3563,60 @@ where
 // -- TVP integration tests --
 
 #[test_on_runtimes]
+async fn column_flags_describe_table_columns<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let table = format!("##{}", random_table().await);
+
+    conn.simple_query(format!(
+        "CREATE TABLE {table} (
+            id INT IDENTITY,
+            plain INT NOT NULL,
+            optional INT NULL,
+            computed AS (plain + 1),
+            version ROWVERSION,
+            sparse INT SPARSE NULL,
+            sparse_set XML COLUMN_SET FOR ALL_SPARSE_COLUMNS
+        )"
+    ))
+    .await?
+    .into_results()
+    .await?;
+
+    let mut stream = conn
+        .simple_query(format!(
+            "SELECT id, plain, optional, computed, version, sparse_set FROM {table}"
+        ))
+        .await?;
+    let columns = stream.columns().await?.unwrap();
+
+    let having = |flag: ColumnFlag| -> Vec<&str> {
+        columns
+            .iter()
+            .filter(|column| column.flags().contains(flag))
+            .map(|column| column.name())
+            .collect()
+    };
+    assert_eq!(vec!["id"], having(ColumnFlag::Identity));
+    assert_eq!(vec!["computed"], having(ColumnFlag::Computed));
+    assert_eq!(vec!["sparse_set"], having(ColumnFlag::SparseColumnSet));
+    assert_eq!(
+        vec!["optional", "computed", "sparse_set"],
+        having(ColumnFlag::Nullable)
+    );
+
+    let updateable: Vec<_> = columns
+        .iter()
+        .filter(|column| column.is_updateable())
+        .map(|column| column.name())
+        .collect();
+    assert_eq!(vec!["plain", "optional", "sparse_set"], updateable);
+
+    Ok(())
+}
+
+#[test_on_runtimes]
 async fn tvp_as_stored_proc_param<S>(mut conn: tiberius::Client<S>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
