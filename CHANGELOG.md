@@ -29,6 +29,8 @@
 - Server: a malformed LOGIN7 message is an error. Before logging in, a client
   could make the server panic, or reserve up to 4 GB of memory. Reserved login
   flags are now ignored.
+- Server: a request of several packets no longer hangs the connection when some
+  of them arrive together.
 - BREAKING: values passed to `sp_executesql`, `sp_prepexec` and `sp_execute`
   (`Client::execute_declared_until_error`, `Client::prep_exec`,
   `Client::prep_exec_until_error` and every `PreparedStatement` execution)
